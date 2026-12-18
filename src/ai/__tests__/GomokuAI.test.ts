@@ -1,5 +1,14 @@
 import { describe, it, expect } from 'vitest';
-import { GomokuAI } from '../GomokuAI';
+import { GomokuEngineAI } from '../omok/GomokuEngineAI';
+import {
+  encodeKataOmokInputs,
+  evaluateKataOmokPosition,
+  KATA_OMOK_GLOBAL_FEATURES,
+  KATA_OMOK_INPUT_PLANES,
+} from '../omok/KataOmokNet';
+import { isLegalOmokCell } from '../omok/OmokPatterns';
+import { buildOmokCacheKey } from '../core/LruCache';
+import { createCancelToken } from '../core/TimeBudget';
 import { GomokuEngine, checkRenjuForbidden, checkWinAt } from '../../rules/GomokuEngine';
 import {
   AIDifficulty,
@@ -10,133 +19,6 @@ import {
   WHITE,
   opponentColor,
 } from '../../rules/types';
-
-describe('GomokuAI (Omok 5-Level Engine)', () => {
-  it('immediately plays an open winning 5-in-a-row move when available', () => {
-    const board = new Uint8Array(15 * 15);
-    // White has 4 in a row at (5,7)..(8,7), blocked at (4,7) by Black, open at (9,7)
-    board[7 * 15 + 4] = BLACK;
-    board[7 * 15 + 5] = WHITE;
-    board[7 * 15 + 6] = WHITE;
-    board[7 * 15 + 7] = WHITE;
-    board[7 * 15 + 8] = WHITE;
-
-    const ai = new GomokuAI();
-    const res = ai.chooseMove({
-      board,
-      size: 15,
-      color: WHITE,
-      ruleset: 'korean',
-      komi: 0,
-      koPoint: null,
-      captures: { black: 0, white: 0 },
-      lastMove: { x: 4, y: 7 },
-      opponentPassed: false,
-      moveCount: 5,
-      positionHashes: [],
-      difficulty: 3,
-      gameType: 'omok',
-      omokRuleset: 'renju',
-    });
-
-    expect(res.coord).toEqual({ x: 9, y: 7 });
-    expect(res.engineBackend).toBe('katago-omok-puct');
-  });
-
-  it('immediately blocks opponent straight four threat across competitive levels', () => {
-    const board = new Uint8Array(15 * 15);
-    // White threatens winning 5 at (7,7) because (2,7) is capped by Black
-    board[7 * 15 + 2] = BLACK;
-    board[7 * 15 + 3] = WHITE;
-    board[7 * 15 + 4] = WHITE;
-    board[7 * 15 + 5] = WHITE;
-    board[7 * 15 + 6] = WHITE;
-    board[0 * 15 + 0] = BLACK;
-    board[0 * 15 + 1] = BLACK;
-
-    const ai = new GomokuAI();
-    for (const diff of [2, 3, 4, 5] as AIDifficulty[]) {
-      const res = ai.chooseMove({
-        board,
-        size: 15,
-        color: BLACK,
-        ruleset: 'korean',
-        komi: 0,
-        koPoint: null,
-        captures: { black: 0, white: 0 },
-        lastMove: { x: 6, y: 7 },
-        opponentPassed: false,
-        moveCount: 7,
-        positionHashes: [],
-        difficulty: diff,
-        gameType: 'omok',
-        omokRuleset: 'renju',
-      });
-      expect(res.coord).toEqual({ x: 7, y: 7 });
-    }
-  });
-
-  it('never chooses a Renju forbidden intersection when playing Black across Lv.1 to Lv.5', () => {
-    const engine = new GomokuEngine({
-      boardSize: 15,
-      ruleset: 'korean',
-      gameType: 'omok',
-      omokRuleset: 'renju',
-      handicap: 0,
-      komi: 0,
-      superko: false,
-      mode: 'ai',
-      humanColor: WHITE,
-      aiDifficulty: 4,
-      mainTimeSeconds: 0,
-      byoyomiSeconds: 0,
-      byoyomiPeriods: 0,
-    });
-
-    // Construct an open 3-3 trap at (7,7) surrounded by strong shapes
-    engine.playMove(5, 7); // B
-    engine.playMove(1, 1); // W
-    engine.playMove(6, 7); // B
-    engine.playMove(1, 2); // W
-    engine.playMove(7, 5); // B
-    engine.playMove(2, 1); // W
-    engine.playMove(7, 6); // B
-    engine.playMove(2, 2); // W
-
-    expect(checkRenjuForbidden(new Uint8Array(engine.board), 15, 7, 7).forbidden).toBe(true);
-
-    const ai = new GomokuAI();
-    for (const difficulty of [1, 2, 3, 4, 5] as AIDifficulty[]) {
-      const res = ai.chooseMove({
-        board: engine.board,
-        size: 15,
-        color: BLACK,
-        ruleset: 'korean',
-        komi: 0,
-        koPoint: null,
-        captures: engine.captures,
-        lastMove: { x: 2, y: 2 },
-        opponentPassed: false,
-        moveCount: engine.history.length,
-        positionHashes: [],
-        difficulty,
-        gameType: 'omok',
-        omokRuleset: 'renju',
-        includeHints: true,
-      });
-
-      expect(res.coord).not.toBeNull();
-      const chosen = res.coord!;
-      expect(chosen).not.toEqual({ x: 7, y: 7 });
-      expect(engine.board[chosen.y * 15 + chosen.x]).toBe(EMPTY);
-      expect(checkRenjuForbidden(new Uint8Array(engine.board), 15, chosen.x, chosen.y).forbidden).toBe(
-        false
-      );
-      expect(res.topSuggestions?.length).toBeGreaterThanOrEqual(1);
-      expect(res.topSuggestions?.length).toBeLessThanOrEqual(3);
-    }
-  });
-});
 
 function createDeterministicRng(seed: number): () => number {
   let s = seed >>> 0 || 1;
@@ -207,12 +89,6 @@ function createOmok15Engine(aiDifficulty: AIDifficulty = 3): GomokuEngine {
   });
 }
 
-/**
- * Deterministic ordinary casual-human Omok policy on 15x15 (Renju):
- * - Takes immediate 5-in-a-row wins and blocks urgent 4-in-a-row threats
- * - Plays basic local shape, open-3 attack/defense, and open-2 building
- * - Does NOT search deep lookahead, multi-move VCF sequences, split-gap patterns, or fork solvers
- */
 function selectCasualOmokMove(engine: GomokuEngine, rng: () => number): Coord | null {
   const size = engine.size;
   const board = engine.board;
@@ -280,7 +156,7 @@ function selectCasualOmokMove(engine: GomokuEngine, rng: () => number): Coord | 
   return best;
 }
 
-function makeOmokAiPolicy(ai: GomokuAI, difficulty: AIDifficulty): (e: GomokuEngine) => Coord | null {
+function makeOmokAiPolicy(ai: GomokuEngineAI, difficulty: AIDifficulty): (e: GomokuEngine) => Coord | null {
   return (e: GomokuEngine) => {
     const last = e.history.length > 0 ? e.history[e.history.length - 1] : null;
     return ai.chooseMove({
@@ -309,9 +185,7 @@ function playOmok15Match(
   maxPlies = 60
 ): PlayerColor | 'draw' {
   const engine = createOmok15Engine(3);
-  for (const [ox, oy] of openingMoves) {
-    engine.playMove(ox, oy);
-  }
+  for (const [ox, oy] of openingMoves) engine.playMove(ox, oy);
   for (let m = 0; m < maxPlies && engine.phase === 'playing'; m++) {
     const mv = engine.currentTurn === BLACK ? blackPolicy(engine) : whitePolicy(engine);
     if (!mv || !engine.playMove(mv.x, mv.y).valid) break;
@@ -330,48 +204,100 @@ const NEUTRAL_OPENINGS: Array<Array<[number, number]>> = [
   [[7, 7], [6, 8], [8, 6]],
 ];
 
-describe('GomokuAI Difficulty Calibration, Hint Contract & Renju Safety', () => {
-  it('excludes Renju 4-4 and overline forbidden moves for Black across Lv.1..5 (with and without hints)', () => {
-    const ai = new GomokuAI();
+describe('GomokuEngineAI, KataOmokNet & OmokPatterns (v6)', () => {
+  it('immediately plays an open winning 5-in-a-row move with katago-omok-puct backend', () => {
+    const board = new Uint8Array(15 * 15);
+    board[7 * 15 + 4] = BLACK;
+    board[7 * 15 + 5] = WHITE;
+    board[7 * 15 + 6] = WHITE;
+    board[7 * 15 + 7] = WHITE;
+    board[7 * 15 + 8] = WHITE;
 
-    // 4-4 trap for Black at (7,7): horizontal B at (5,7),(6,7),(8,7); vertical B at (7,5),(7,6),(7,8)
-    const doubleFourEngine = createOmok15Engine(4);
-    const setup44: Array<[number, number]> = [
-      [5, 7],
-      [0, 0],
-      [6, 7],
-      [0, 1],
-      [8, 7],
-      [2, 0],
-      [7, 5],
-      [2, 1],
-      [7, 6],
-      [4, 0],
-      [7, 8],
-      [1, 0],
-    ];
-    for (const [x, y] of setup44) doubleFourEngine.playMove(x, y);
-    expect(checkRenjuForbidden(new Uint8Array(doubleFourEngine.board), 15, 7, 7).reason).toBe('DOUBLE_FOUR');
+    const ai = new GomokuEngineAI();
+    const res = ai.chooseMove({
+      board,
+      size: 15,
+      color: WHITE,
+      ruleset: 'korean',
+      komi: 0,
+      koPoint: null,
+      captures: { black: 0, white: 0 },
+      lastMove: { x: 4, y: 7 },
+      opponentPassed: false,
+      moveCount: 5,
+      positionHashes: [],
+      difficulty: 3,
+      gameType: 'omok',
+      omokRuleset: 'renju',
+    });
 
-    // Overline trap for Black at (7,7): B at (4,7),(5,7),(6,7),(8,7),(9,7)
-    const overlineEngine = createOmok15Engine(4);
-    const setupOverline: Array<[number, number]> = [
-      [4, 7],
-      [0, 0],
-      [5, 7],
-      [0, 1],
-      [6, 7],
-      [2, 0],
-      [8, 7],
-      [2, 1],
-      [9, 7],
-      [1, 0],
-    ];
-    for (const [x, y] of setupOverline) overlineEngine.playMove(x, y);
-    expect(checkRenjuForbidden(new Uint8Array(overlineEngine.board), 15, 7, 7).reason).toBe('OVERLINE');
+    expect(res.coord).toEqual({ x: 9, y: 7 });
+    expect(res.engineBackend).toBe('katago-omok-puct');
+  });
+
+  it('immediately blocks opponent straight four threat across competitive levels', () => {
+    const board = new Uint8Array(15 * 15);
+    board[7 * 15 + 2] = BLACK;
+    board[7 * 15 + 3] = WHITE;
+    board[7 * 15 + 4] = WHITE;
+    board[7 * 15 + 5] = WHITE;
+    board[7 * 15 + 6] = WHITE;
+    board[0 * 15 + 0] = BLACK;
+    board[0 * 15 + 1] = BLACK;
+
+    const ai = new GomokuEngineAI();
+    for (const diff of [2, 3, 4, 5] as AIDifficulty[]) {
+      const res = ai.chooseMove({
+        board,
+        size: 15,
+        color: BLACK,
+        ruleset: 'korean',
+        komi: 0,
+        koPoint: null,
+        captures: { black: 0, white: 0 },
+        lastMove: { x: 6, y: 7 },
+        opponentPassed: false,
+        moveCount: 7,
+        positionHashes: [],
+        difficulty: diff,
+        gameType: 'omok',
+        omokRuleset: 'renju',
+      });
+      expect(res.coord).toEqual({ x: 7, y: 7 });
+      expect(res.engineBackend).toBe('katago-omok-puct');
+    }
+  });
+
+  it('excludes Renju 3-3, 4-4, and overline forbidden moves for Black across Lv.1..5 (with & without hints)', () => {
+    const ai = new GomokuEngineAI();
+
+    // 3-3 trap at (7,7)
+    const eng33 = createOmok15Engine(4);
+    for (const [x, y] of [[5, 7], [1, 1], [6, 7], [1, 2], [7, 5], [2, 1], [7, 6], [2, 2]] as Array<[number, number]>) {
+      eng33.playMove(x, y);
+    }
+    expect(checkRenjuForbidden(new Uint8Array(eng33.board), 15, 7, 7).reason).toBe('DOUBLE_THREE');
+
+    // 4-4 trap at (7,7)
+    const eng44 = createOmok15Engine(4);
+    for (const [x, y] of [
+      [5, 7], [0, 0], [6, 7], [0, 1], [8, 7], [2, 0], [7, 5], [2, 1], [7, 6], [4, 0], [7, 8], [1, 0],
+    ] as Array<[number, number]>) {
+      eng44.playMove(x, y);
+    }
+    expect(checkRenjuForbidden(new Uint8Array(eng44.board), 15, 7, 7).reason).toBe('DOUBLE_FOUR');
+
+    // Overline trap at (7,7)
+    const engOverline = createOmok15Engine(4);
+    for (const [x, y] of [
+      [4, 7], [0, 0], [5, 7], [0, 1], [6, 7], [2, 0], [8, 7], [2, 1], [9, 7], [1, 0],
+    ] as Array<[number, number]>) {
+      engOverline.playMove(x, y);
+    }
+    expect(checkRenjuForbidden(new Uint8Array(engOverline.board), 15, 7, 7).reason).toBe('OVERLINE');
 
     withSeededRandom(9191, () => {
-      for (const eng of [doubleFourEngine, overlineEngine]) {
+      for (const eng of [eng33, eng44, engOverline]) {
         for (const includeHints of [false, true]) {
           for (const difficulty of [1, 2, 3, 4, 5] as AIDifficulty[]) {
             const res = ai.chooseMove({
@@ -382,7 +308,7 @@ describe('GomokuAI Difficulty Calibration, Hint Contract & Renju Safety', () => 
               komi: 0,
               koPoint: null,
               captures: eng.captures,
-              lastMove: { x: 1, y: 0 },
+              lastMove: eng.history.at(-1)?.coord ?? null,
               opponentPassed: false,
               moveCount: eng.history.length,
               positionHashes: [],
@@ -391,66 +317,176 @@ describe('GomokuAI Difficulty Calibration, Hint Contract & Renju Safety', () => 
               omokRuleset: 'renju',
               includeHints,
             });
+            expect(res.engineBackend).toBe('katago-omok-puct');
             expect(res.coord).not.toBeNull();
             const c = res.coord!;
             expect(c).not.toEqual({ x: 7, y: 7 });
             expect(eng.board[c.y * 15 + c.x]).toBe(EMPTY);
+            expect(isLegalOmokCell(eng.board, 15, c.x, c.y, BLACK, 'renju')).toBe(true);
             expect(checkRenjuForbidden(new Uint8Array(eng.board), 15, c.x, c.y).forbidden).toBe(false);
+            if (res.topSuggestions) {
+              for (const s of res.topSuggestions) {
+                expect(checkRenjuForbidden(new Uint8Array(eng.board), 15, s.coord.x, s.coord.y).forbidden).toBe(false);
+              }
+            }
           }
         }
       }
     });
   });
 
-  it('provides clean sharp Top-3 tactical hints when includeHints: true at Lv.3', () => {
-    const ai = new GomokuAI();
-    const board = new Uint8Array(15 * 15);
-    // White has open-3 at (6,7),(7,7),(8,7); playing (5,7) or (9,7) creates Straight Open-4!
-    board[7 * 15 + 6] = WHITE;
-    board[7 * 15 + 7] = WHITE;
-    board[7 * 15 + 8] = WHITE;
-    board[6 * 15 + 6] = BLACK;
-    board[8 * 15 + 8] = BLACK;
-    board[5 * 15 + 9] = BLACK;
+  it('isolates Renju <-> Freestyle cache keys on a reused GomokuEngineAI instance and in KataOmokNet', () => {
+    expect(buildOmokCacheKey(0xabcdefn, 15, 'renju', BLACK)).not.toBe(
+      buildOmokCacheKey(0xabcdefn, 15, 'freestyle', BLACK)
+    );
+    expect(buildOmokCacheKey(0xabcdefn, 15, 'renju', BLACK)).not.toBe(
+      buildOmokCacheKey(0xabcdefn, 19, 'renju', BLACK)
+    );
 
-    const res = ai.chooseMove({
-      board,
-      size: 15,
-      color: WHITE,
-      ruleset: 'korean',
+    const size = 15;
+    // Overline board: (7,7) is forbidden in Renju, immediate winning 6-in-a-row in Freestyle!
+    const overlineBoard = new Uint8Array(size * size);
+    overlineBoard[7 * size + 4] = BLACK;
+    overlineBoard[7 * size + 5] = BLACK;
+    overlineBoard[7 * size + 6] = BLACK;
+    overlineBoard[7 * size + 8] = BLACK;
+    overlineBoard[7 * size + 9] = BLACK;
+    overlineBoard[0 * size + 0] = WHITE;
+    overlineBoard[0 * size + 1] = WHITE;
+
+    expect(isLegalOmokCell(overlineBoard, size, 7, 7, BLACK, 'renju')).toBe(false);
+    expect(isLegalOmokCell(overlineBoard, size, 7, 7, BLACK, 'freestyle')).toBe(true);
+
+    const encRenju = encodeKataOmokInputs(overlineBoard, size, BLACK, 'renju', { x: 0, y: 1 });
+    const encFree = encodeKataOmokInputs(overlineBoard, size, BLACK, 'freestyle', { x: 0, y: 1 });
+    expect(encRenju.binInputs.length).toBe(KATA_OMOK_INPUT_PLANES * size * size);
+    expect(encRenju.globalInputs.length).toBe(KATA_OMOK_GLOBAL_FEATURES);
+    expect(encRenju.forbiddenMask[7 * size + 7]).toBe(1);
+    expect(encFree.forbiddenMask[7 * size + 7]).toBe(0);
+
+    const evRenju = evaluateKataOmokPosition(overlineBoard, size, BLACK, 'renju', { x: 0, y: 1 });
+    const evFree = evaluateKataOmokPosition(overlineBoard, size, BLACK, 'freestyle', { x: 0, y: 1 });
+    expect(evRenju.policyProbs[7 * size + 7]).toBe(0);
+    expect(evFree.policyProbs[7 * size + 7]).toBeGreaterThan(0);
+
+    // Reused engine instance switching Renju -> Freestyle -> Renju
+    const sharedAi = new GomokuEngineAI();
+    const baseReq = {
+      board: overlineBoard,
+      size: 15 as const,
+      color: BLACK,
+      ruleset: 'korean' as const,
       komi: 0,
       koPoint: null,
       captures: { black: 0, white: 0 },
-      lastMove: { x: 9, y: 5 },
+      lastMove: { x: 0, y: 1 },
       opponentPassed: false,
-      moveCount: 6,
-      positionHashes: [],
-      difficulty: 3,
-      gameType: 'omok',
-      omokRuleset: 'renju',
-      includeHints: true,
-    });
+      moveCount: 7,
+      positionHashes: [] as string[],
+      difficulty: 4 as AIDifficulty,
+      gameType: 'omok' as const,
+    };
 
-    expect(res.coord).not.toBeNull();
-    expect(
-      (res.coord!.x === 5 && res.coord!.y === 7) || (res.coord!.x === 9 && res.coord!.y === 7)
-    ).toBe(true);
-    expect(res.topSuggestions).toBeDefined();
-    expect(res.topSuggestions!.length).toBeGreaterThanOrEqual(1);
-    expect(res.topSuggestions!.length).toBeLessThanOrEqual(3);
-    expect(res.topSuggestions![0].coord).toEqual(res.coord);
-    for (const s of res.topSuggestions!) {
-      expect(s.winrate).toBeGreaterThanOrEqual(0);
-      expect(s.winrate).toBeLessThanOrEqual(1);
-      expect(board[s.coord.y * 15 + s.coord.x]).toBe(EMPTY);
-    }
+    const r1 = sharedAi.chooseMove({ ...baseReq, omokRuleset: 'renju' });
+    expect(r1.coord).not.toEqual({ x: 7, y: 7 });
+    expect(checkRenjuForbidden(overlineBoard, size, r1.coord!.x, r1.coord!.y).forbidden).toBe(false);
+
+    const r2 = sharedAi.chooseMove({ ...baseReq, omokRuleset: 'freestyle' });
+    expect(r2.coord).toEqual({ x: 7, y: 7 });
+
+    const r3 = sharedAi.chooseMove({ ...baseReq, omokRuleset: 'renju' });
+    expect(r3.coord).not.toEqual({ x: 7, y: 7 });
+    expect(checkRenjuForbidden(overlineBoard, size, r3.coord!.x, r3.coord!.y).forbidden).toBe(false);
+
+    // Pre-cancelled token exits cleanly without stalling
+    const cancel = createCancelToken();
+    cancel.cancel();
+    const rCancel = sharedAi.chooseMove({ ...baseReq, omokRuleset: 'renju', difficulty: 5 }, cancel);
+    expect(rCancel.coord).not.toBeNull();
+    expect(rCancel.elapsedMs).toBeLessThan(150);
   });
 
+  it('finds Open-4 and immediate winning 5-in-a-row cleanly when includeHints: true at Lv.1..3', () => {
+    const ai = new GomokuEngineAI();
+
+    // Straight Open-4 opportunity at (5,7) or (9,7)
+    const open4Board = new Uint8Array(15 * 15);
+    open4Board[7 * 15 + 6] = WHITE;
+    open4Board[7 * 15 + 7] = WHITE;
+    open4Board[7 * 15 + 8] = WHITE;
+    open4Board[6 * 15 + 6] = BLACK;
+    open4Board[8 * 15 + 8] = BLACK;
+    open4Board[5 * 15 + 9] = BLACK;
+
+    // Immediate winning 5 at (9,7)
+    const win5Board = new Uint8Array(15 * 15);
+    win5Board[7 * 15 + 4] = BLACK;
+    win5Board[7 * 15 + 5] = WHITE;
+    win5Board[7 * 15 + 6] = WHITE;
+    win5Board[7 * 15 + 7] = WHITE;
+    win5Board[7 * 15 + 8] = WHITE;
+
+    for (const difficulty of [1, 2, 3] as AIDifficulty[]) {
+      const open4Res = ai.chooseMove({
+        board: open4Board,
+        size: 15,
+        color: WHITE,
+        ruleset: 'korean',
+        komi: 0,
+        koPoint: null,
+        captures: { black: 0, white: 0 },
+        lastMove: { x: 9, y: 5 },
+        opponentPassed: false,
+        moveCount: 6,
+        positionHashes: [],
+        difficulty,
+        gameType: 'omok',
+        omokRuleset: 'renju',
+        includeHints: true,
+      });
+      expect(open4Res.engineBackend).toBe('katago-omok-puct');
+      expect(
+        (open4Res.coord!.x === 5 && open4Res.coord!.y === 7) ||
+          (open4Res.coord!.x === 9 && open4Res.coord!.y === 7)
+      ).toBe(true);
+      expect(open4Res.topSuggestions!.length).toBeGreaterThanOrEqual(1);
+      expect(open4Res.topSuggestions!.length).toBeLessThanOrEqual(3);
+      expect(open4Res.topSuggestions![0].coord).toEqual(open4Res.coord);
+      for (const s of open4Res.topSuggestions!) {
+        expect(s.winrate).toBeGreaterThanOrEqual(0);
+        expect(s.winrate).toBeLessThanOrEqual(1);
+        expect(open4Board[s.coord.y * 15 + s.coord.x]).toBe(EMPTY);
+      }
+
+      const winRes = ai.chooseMove({
+        board: win5Board,
+        size: 15,
+        color: WHITE,
+        ruleset: 'korean',
+        komi: 0,
+        koPoint: null,
+        captures: { black: 0, white: 0 },
+        lastMove: { x: 4, y: 7 },
+        opponentPassed: false,
+        moveCount: 5,
+        positionHashes: [],
+        difficulty,
+        gameType: 'omok',
+        omokRuleset: 'renju',
+        includeHints: true,
+      });
+      expect(winRes.coord).toEqual({ x: 9, y: 7 });
+      expect(winRes.topSuggestions![0].coord).toEqual({ x: 9, y: 7 });
+    }
+  });
+});
+
+describe('GomokuEngineAI Difficulty Calibration & Benchmarks (v6)', () => {
   it(
     'maintains monotonic strength ordering (Lv.1 < Lv.2 < Lv.3 < Lv.4 <= Lv.5)',
     () => {
       withSeededRandom(20261114, () => {
-        const ai = new GomokuAI();
+        const ai = new GomokuEngineAI();
 
         const runSeries = (
           high: AIDifficulty,
@@ -485,35 +521,16 @@ describe('GomokuAI Difficulty Calibration, Hint Contract & Renju Safety', () => 
         expect(lv3VsLv2.scoreRate).toBeGreaterThan(0.5);
         expect(lv4VsLv3.scoreRate).toBeGreaterThan(0.5);
 
-        // Lv.5 vs Lv.4 on balanced tactical fighting positions (Black & White)
         const midgameFighting: Array<{ opening: Array<[number, number]>; lv5AsBlack: boolean }> = [
           {
             opening: [
-              [7, 7],
-              [8, 7],
-              [7, 8],
-              [8, 8],
-              [6, 6],
-              [6, 8],
-              [9, 6],
-              [5, 9],
-              [8, 6],
-              [7, 6],
+              [7, 7], [8, 7], [7, 8], [8, 8], [6, 6], [6, 8], [9, 6], [5, 9], [8, 6], [7, 6],
             ],
             lv5AsBlack: true,
           },
           {
             opening: [
-              [7, 7],
-              [8, 7],
-              [7, 8],
-              [8, 8],
-              [6, 6],
-              [6, 8],
-              [9, 6],
-              [5, 9],
-              [8, 6],
-              [7, 6],
+              [7, 7], [8, 7], [7, 8], [8, 8], [6, 6], [6, 8], [9, 6], [5, 9], [8, 6], [7, 6],
             ],
             lv5AsBlack: false,
           },
@@ -543,7 +560,7 @@ describe('GomokuAI Difficulty Calibration, Hint Contract & Renju Safety', () => 
     'allows casual-human baseline >= 50% winrate vs Lv.1..3 while Lv.4 and Lv.5 defeat casual baseline',
     () => {
       withSeededRandom(101, () => {
-        const ai = new GomokuAI();
+        const ai = new GomokuEngineAI();
 
         const runCasualVsAi = (diff: AIDifficulty, games: number): number => {
           let casualWins = 0;
@@ -568,7 +585,6 @@ describe('GomokuAI Difficulty Calibration, Hint Contract & Renju Safety', () => 
         expect(casualVsLv2).toBeGreaterThanOrEqual(0.5);
         expect(casualVsLv3).toBeGreaterThanOrEqual(0.5);
 
-        // Generate 2 balanced 16-ply fighting positions via Casual self-play (seeds 1*97 and 4*97)
         const makeFightingOpening = (seed: number): Array<[number, number]> => {
           const eng = createOmok15Engine(3);
           const rng = createDeterministicRng(seed);

@@ -1,52 +1,140 @@
 import {
-  BLACK,
-  WHITE,
-  BoardSize,
-  Coord,
-  GameConfig,
-  GameType,
-  OmokRulesetType,
-  PlayerColor,
-  RulesetType,
+  BLACK, WHITE, EMPTY, BoardEngine, BoardSize, Coord,
+  GameType, OmokRulesetType, PlayerColor, RulesetType,
 } from './types';
-import { GoEngine } from './GoEngine';
-import { GomokuEngine } from './GomokuEngine';
+
+type SgfNode = Map<string, string[]>;
 
 function coordToSgf(coord: Coord | null): string {
-  if (!coord) return '';
-  const a = String.fromCharCode(97 + coord.x);
-  const b = String.fromCharCode(97 + coord.y);
-  return `${a}${b}`;
+  return coord ? `${String.fromCharCode(97 + coord.x)}${String.fromCharCode(97 + coord.y)}` : '';
 }
 
 function sgfToCoord(token: string, size: BoardSize): Coord | null {
   const clean = token.trim();
-  if (clean.length === 0 || (clean === 'tt' && size <= 19)) {
-    return null; // Pass
-  }
-  if (clean.length < 2) return null;
+  if (clean.length === 0 || (clean === 'tt' && size <= 19) || clean.length < 2) return null;
   const x = clean.charCodeAt(0) - 97;
   const y = clean.charCodeAt(1) - 97;
-  if (x < 0 || x >= size || y < 0 || y >= size) return null;
-  return { x, y };
+  return x >= 0 && x < size && y >= 0 && y < size ? { x, y } : null;
+}
+
+function expandSgfCoords(value: string, size: BoardSize): Coord[] {
+  const clean = value.trim();
+  const colonIdx = clean.indexOf(':');
+  if (colonIdx === -1) {
+    const pt = sgfToCoord(clean, size);
+    return pt ? [pt] : [];
+  }
+  const a = sgfToCoord(clean.slice(0, colonIdx), size);
+  const b = sgfToCoord(clean.slice(colonIdx + 1), size);
+  if (!a || !b) return [];
+  const res: Coord[] = [];
+  for (let y = Math.min(a.y, b.y); y <= Math.max(a.y, b.y); y++) {
+    for (let x = Math.min(a.x, b.x); x <= Math.max(a.x, b.x); x++) res.push({ x, y });
+  }
+  return res;
 }
 
 function escapeSgfText(text: string): string {
   return text.replace(/\\/g, '\\\\').replace(/\]/g, '\\]');
 }
 
-export function exportToSgf(engine: GoEngine | GomokuEngine): string {
+function isUpperAscii(code: number): boolean {
+  return code >= 65 && code <= 90;
+}
+
+function readBracketValue(sgf: string, startIdx: number): { value: string; nextIdx: number } {
+  let i = startIdx + 1;
+  let val = '';
+  const len = sgf.length;
+  while (i < len) {
+    const c = sgf[i];
+    if (c === '\\') {
+      if (++i < len) {
+        const next = sgf[i];
+        if (next === '\r' && i + 1 < len && sgf[i + 1] === '\n') i++;
+        else if (next !== '\r' && next !== '\n') val += next;
+        i++;
+      }
+    } else if (c === ']') {
+      return { value: val, nextIdx: i + 1 };
+    } else {
+      val += c;
+      i++;
+    }
+  }
+  return { value: val, nextIdx: i };
+}
+
+/** Single-pass bracket-aware SGF main-line parser handling nested variations and escapes. */
+function extractMainLineNodes(sgf: string): SgfNode[] {
+  const nodes: SgfNode[] = [];
+  const stack: Array<{ isMain: boolean; childTaken: boolean }> = [];
+  let rootClosed = false;
+  let activeNode: SgfNode | null = null;
+  let i = 0;
+  const len = sgf.length;
+
+  while (i < len) {
+    const ch = sgf[i];
+    if (ch === '(') {
+      if (stack.length === 0) {
+        if (rootClosed) break;
+        stack.push({ isMain: true, childTaken: false });
+      } else {
+        const parent = stack[stack.length - 1];
+        const isMain = parent.isMain && !parent.childTaken;
+        parent.childTaken = true;
+        stack.push({ isMain, childTaken: false });
+      }
+      activeNode = null;
+      i++;
+    } else if (ch === ')') {
+      if (stack.length > 0) {
+        stack.pop();
+        if (stack.length === 0) rootClosed = true;
+      }
+      activeNode = null;
+      i++;
+    } else if (ch === ';') {
+      const inMain = stack.length > 0 ? stack[stack.length - 1].isMain : !rootClosed;
+      activeNode = inMain ? new Map<string, string[]>() : null;
+      if (activeNode) nodes.push(activeNode);
+      i++;
+    } else if (activeNode && isUpperAscii(sgf.charCodeAt(i))) {
+      let keyEnd = i;
+      while (keyEnd < len && isUpperAscii(sgf.charCodeAt(keyEnd))) keyEnd++;
+      const key = sgf.slice(i, keyEnd);
+      i = keyEnd;
+      const values: string[] = [];
+      while (i < len) {
+        while (i < len && sgf.charCodeAt(i) <= 32) i++;
+        if (i >= len || sgf[i] !== '[') break;
+        const parsed = readBracketValue(sgf, i);
+        values.push(parsed.value);
+        i = parsed.nextIdx;
+      }
+      if (values.length > 0) {
+        const prev = activeNode.get(key);
+        if (prev) prev.push(...values);
+        else activeNode.set(key, values);
+      }
+    } else if (ch === '[') {
+      i = readBracketValue(sgf, i).nextIdx;
+    } else {
+      i++;
+    }
+  }
+  return nodes;
+}
+
+export function exportToSgf(engine: BoardEngine): string {
   const cfg = engine.config;
-  const isOmok = cfg.gameType === 'omok' || engine instanceof GomokuEngine;
+  const isOmok = cfg.gameType === 'omok';
   const dateStr = new Date().toISOString().slice(0, 10);
   const gm = isOmok ? 4 : 1;
   const ru = isOmok
-    ? (cfg.omokRuleset ?? 'renju') === 'freestyle'
-      ? 'Freestyle'
-      : 'Renju'
-    : cfg.ruleset === 'korean'
-      ? 'Korean'
-      : 'Chinese';
+    ? (cfg.omokRuleset ?? 'renju') === 'freestyle' ? 'Freestyle' : 'Renju'
+    : cfg.ruleset === 'korean' ? 'Korean' : 'Chinese';
   const pb = escapeSgfText(
     cfg.blackName || (cfg.mode === 'ai' && cfg.humanColor === WHITE ? `AI (Lv.${cfg.aiDifficulty})` : '흑 대국자')
   );
@@ -56,33 +144,42 @@ export function exportToSgf(engine: GoEngine | GomokuEngine): string {
 
   let re = '';
   if (engine.result) {
-    if (engine.result.winner === 'draw') {
-      re = 'RE[0]';
-    } else {
+    if (engine.result.winner === 'draw') re = 'RE[0]';
+    else {
       const w = engine.result.winner === BLACK ? 'B' : 'W';
-      if (engine.result.reason === 'resign') re = `RE[${w}+R]`;
-      else if (engine.result.reason === 'timeout') re = `RE[${w}+T]`;
-      else if (engine.result.reason === 'five_in_row') re = `RE[${w}+5]`;
-      else re = `RE[${w}+${engine.result.margin ?? 0}]`;
+      re =
+        engine.result.reason === 'resign' ? `RE[${w}+R]`
+          : engine.result.reason === 'timeout' ? `RE[${w}+T]`
+            : engine.result.reason === 'five_in_row' ? `RE[${w}+5]`
+              : `RE[${w}+${engine.result.margin ?? 0}]`;
     }
   }
 
-  let header = `(;FF[4]GM[${gm}]CA[UTF-8]AP[Sudam3DBaduk:2.0]SZ[${engine.size}]KM[${isOmok ? 0 : cfg.komi}]RU[${ru}]DT[${dateStr}]PB[${pb}]PW[${pw}]`;
-  if (re) header += re;
+  let header = `(;FF[4]GM[${gm}]CA[UTF-8]AP[Sudam3DBaduk:6.0]SZ[${engine.size}]KM[${isOmok ? 0 : cfg.komi}]RU[${ru}]DT[${dateStr}]PB[${pb}]PW[${pw}]${re}`;
+  const setupBlack: Coord[] = [];
+  const setupWhite: Coord[] = [];
+  const size = engine.size;
+  for (let i = 0; i < size * size; i++) {
+    const stone = engine.initialBoard[i];
+    if (stone === BLACK) setupBlack.push({ x: i % size, y: Math.floor(i / size) });
+    else if (stone === WHITE) setupWhite.push({ x: i % size, y: Math.floor(i / size) });
+  }
 
-  if (!isOmok && engine instanceof GoEngine && engine.handicapStones.length >= 2) {
-    header += `HA[${engine.handicapStones.length}]AB`;
-    for (const pt of engine.handicapStones) {
-      header += `[${coordToSgf(pt)}]`;
-    }
+  const handicapCount = !isOmok && cfg.handicap >= 2 ? cfg.handicap : 0;
+  if (handicapCount >= 2) header += `HA[${handicapCount}]`;
+  if (setupBlack.length > 0) header += `AB${setupBlack.map((pt) => `[${coordToSgf(pt)}]`).join('')}`;
+  if (setupWhite.length > 0) header += `AW${setupWhite.map((pt) => `[${coordToSgf(pt)}]`).join('')}`;
+
+  const firstTurn = engine.history.length > 0 ? engine.history[0].color : engine.currentTurn;
+  if (handicapCount < 2 && (setupBlack.length > 0 || setupWhite.length > 0) && firstTurn === WHITE) {
+    header += 'PL[W]';
   }
 
   let body = '';
-  for (const move of engine.history) {
-    const tag = move.color === BLACK ? 'B' : 'W';
-    body += `;${tag}[${coordToSgf(move.coord)}]`;
+  for (let i = 0; i < engine.history.length; i++) {
+    const move = engine.history[i];
+    body += `;${move.color === BLACK ? 'B' : 'W'}[${coordToSgf(move.coord)}]`;
   }
-
   return `${header}${body})\n`;
 }
 
@@ -93,6 +190,7 @@ export interface ParsedSgfGame {
   komi: number;
   ruleset: RulesetType;
   handicap: number;
+  initialTurn?: PlayerColor;
   setupBlack: Coord[];
   setupWhite: Coord[];
   moves: Array<{ color: PlayerColor; coord: Coord | null }>;
@@ -102,159 +200,91 @@ export interface ParsedSgfGame {
 }
 
 export function parseSgf(sgfContent: string): ParsedSgfGame {
-  // Tokenize SGF properties along the main variation (first branch if variations exist)
   let gameType: GameType = 'baduk';
+  let explicitGm = false;
   let omokRuleset: OmokRulesetType = 'renju';
   let boardSize: BoardSize = 19;
   let komi = 6.5;
   let ruleset: RulesetType = 'korean';
   let handicap = 0;
-  const setupBlack: Coord[] = [];
-  const setupWhite: Coord[] = [];
-  const moves: Array<{ color: PlayerColor; coord: Coord | null }> = [];
+  let initialTurn: PlayerColor | undefined;
   let blackName: string | undefined;
   let whiteName: string | undefined;
   let resultText: string | undefined;
 
-  // Strip nested side-variations while keeping the main trunk
-  let mainLine = '';
-  let depth = 0;
-  let inBracket = false;
-  let escaped = false;
-  // Keep depth === 1 (primary game tree) and stop if a sibling variation starts after depth 1 closes,
-  // or skip nested sub-variations (depth > 1) after first child
-  let closedAtDepth1 = false;
-  const branchTakenAtDepth = new Map<number, boolean>();
+  const nodes = extractMainLineNodes(sgfContent);
+  const setupBlack: Coord[] = [];
+  const setupWhite: Coord[] = [];
+  const moves: Array<{ color: PlayerColor; coord: Coord | null }> = [];
 
-  for (let i = 0; i < sgfContent.length; i++) {
-    const ch = sgfContent[i];
-    if (inBracket) {
-      if (depth === 1) mainLine += ch;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === ']') {
-        inBracket = false;
+  if (nodes.length > 0) {
+    const root = nodes[0];
+    // Pass 1: resolve metadata (GM/SZ/RU) before decoding setup coordinates
+    const gmVal = root.get('GM')?.[0];
+    if (gmVal) {
+      const gm = parseInt(gmVal, 10);
+      if (!Number.isNaN(gm)) {
+        explicitGm = true;
+        gameType = gm === 4 || gm === 5 ? 'omok' : 'baduk';
       }
-      continue;
     }
+    const szVal = root.get('SZ')?.[0];
+    if (szVal) {
+      const sz = parseInt(szVal, 10);
+      if (sz === 9 || sz === 13 || sz === 15 || sz === 19) {
+        boardSize = sz;
+        if (sz === 15 && !explicitGm) gameType = 'omok';
+      }
+    }
+    const kmVal = root.get('KM')?.[0];
+    if (kmVal) {
+      const km = parseFloat(kmVal);
+      if (!Number.isNaN(km)) komi = km;
+    }
+    const ruVal = root.get('RU')?.[0];
+    if (ruVal) {
+      if (/freestyle|gomoku/i.test(ruVal)) { omokRuleset = 'freestyle'; gameType = 'omok'; }
+      else if (/renju/i.test(ruVal)) { omokRuleset = 'renju'; gameType = 'omok'; }
+      else if (/chinese|area|aga/i.test(ruVal)) ruleset = 'chinese';
+      else ruleset = 'korean';
+    }
+    const haVal = root.get('HA')?.[0];
+    if (haVal) {
+      const ha = parseInt(haVal, 10);
+      if (!Number.isNaN(ha)) handicap = ha;
+    }
+    const plVal = root.get('PL')?.[0]?.trim().toUpperCase();
+    if (plVal === 'B') initialTurn = BLACK;
+    else if (plVal === 'W') initialTurn = WHITE;
 
-    if (ch === '[') {
-      inBracket = true;
-      if (depth === 1) mainLine += ch;
-    } else if (ch === '(') {
-      const parentDepth = depth;
-      if (parentDepth === 0) {
-        if (closedAtDepth1) break;
-        depth = 1;
-      } else {
-        if (!branchTakenAtDepth.get(parentDepth)) {
-          branchTakenAtDepth.set(parentDepth, true);
-          // Inline first branch into main trunk
-          depth = 1;
-        } else {
-          depth = parentDepth + 1;
-        }
-      }
-    } else if (ch === ')') {
-      if (depth === 1) {
-        closedAtDepth1 = true;
-        depth = 0;
-      } else if (depth > 1) {
-        depth--;
-      }
-    } else {
-      if (depth === 1) mainLine += ch;
+    blackName = root.get('PB')?.[0] || undefined;
+    whiteName = root.get('PW')?.[0] || undefined;
+    resultText = root.get('RE')?.[0] || undefined;
+
+    // Pass 2: root-only setup stones (AB/AW/AE) with compressed range support
+    const setupGrid = new Uint8Array(boardSize * boardSize);
+    const applySetup = (values: string[] | undefined, color: 0 | 1 | 2) => {
+      if (!values) return;
+      for (const v of values) for (const pt of expandSgfCoords(v, boardSize)) setupGrid[pt.y * boardSize + pt.x] = color;
+    };
+    applySetup(root.get('AB'), BLACK);
+    applySetup(root.get('AW'), WHITE);
+    applySetup(root.get('AE'), EMPTY);
+    for (let i = 0; i < setupGrid.length; i++) {
+      if (setupGrid[i] === BLACK) setupBlack.push({ x: i % boardSize, y: Math.floor(i / boardSize) });
+      else if (setupGrid[i] === WHITE) setupWhite.push({ x: i % boardSize, y: Math.floor(i / boardSize) });
     }
   }
 
-  const source = mainLine.length > 0 ? mainLine : sgfContent;
-  const nodeStrings = source.split(';').slice(1);
-
-  const propRegex = /([A-Z]+)((?:\[(?:\\.|[^\]])*\])+)/g;
-  const valRegex = /\[((?:\\.|[^\]])*)\]/g;
-
-  nodeStrings.forEach((nodeStr, nodeIdx) => {
-    propRegex.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = propRegex.exec(nodeStr)) !== null) {
-      const key = match[1];
-      const rawVals = match[2];
-      const values: string[] = [];
-      valRegex.lastIndex = 0;
-      let vMatch: RegExpExecArray | null;
-      while ((vMatch = valRegex.exec(rawVals)) !== null) {
-        values.push(vMatch[1].replace(/\\(.)/g, '$1'));
-      }
-
-      if (nodeIdx === 0) {
-        if (key === 'GM' && values[0]) {
-          const gm = parseInt(values[0], 10);
-          if (gm === 4 || gm === 5) gameType = 'omok';
-        } else if (key === 'SZ' && values[0]) {
-          const sz = parseInt(values[0], 10);
-          if (sz === 9 || sz === 13 || sz === 15 || sz === 19) {
-            boardSize = sz;
-            if (sz === 15) gameType = 'omok';
-          }
-        } else if (key === 'KM' && values[0]) {
-          const km = parseFloat(values[0]);
-          if (!Number.isNaN(km)) komi = km;
-        } else if (key === 'RU' && values[0]) {
-          if (/freestyle|gomoku/i.test(values[0])) {
-            omokRuleset = 'freestyle';
-            gameType = 'omok';
-          } else if (/renju/i.test(values[0])) {
-            omokRuleset = 'renju';
-            gameType = 'omok';
-          } else if (/chinese|area|aga/i.test(values[0])) {
-            ruleset = 'chinese';
-          } else {
-            ruleset = 'korean';
-          }
-        } else if (key === 'HA' && values[0]) {
-          const ha = parseInt(values[0], 10);
-          if (!Number.isNaN(ha)) handicap = ha;
-        } else if (key === 'PB' && values[0]) {
-          blackName = values[0];
-        } else if (key === 'PW' && values[0]) {
-          whiteName = values[0];
-        } else if (key === 'RE' && values[0]) {
-          resultText = values[0];
-        }
-      }
-
-      if (key === 'AB') {
-        for (const v of values) {
-          const pt = sgfToCoord(v, boardSize);
-          if (pt) setupBlack.push(pt);
-        }
-      } else if (key === 'AW') {
-        for (const v of values) {
-          const pt = sgfToCoord(v, boardSize);
-          if (pt) setupWhite.push(pt);
-        }
-      } else if (key === 'B' && values.length > 0) {
-        moves.push({ color: BLACK, coord: sgfToCoord(values[0], boardSize) });
-      } else if (key === 'W' && values.length > 0) {
-        moves.push({ color: WHITE, coord: sgfToCoord(values[0], boardSize) });
-      }
-    }
-  });
+  for (const node of nodes) {
+    const bVals = node.get('B');
+    if (bVals && bVals.length > 0) moves.push({ color: BLACK, coord: sgfToCoord(bVals[0], boardSize) });
+    const wVals = node.get('W');
+    if (wVals && wVals.length > 0) moves.push({ color: WHITE, coord: sgfToCoord(wVals[0], boardSize) });
+  }
 
   return {
-    gameType,
-    omokRuleset,
-    boardSize,
-    komi,
-    ruleset,
-    handicap,
-    setupBlack,
-    setupWhite,
-    moves,
-    blackName,
-    whiteName,
-    resultText,
+    gameType, omokRuleset, boardSize, komi, ruleset, handicap, initialTurn,
+    setupBlack, setupWhite, moves, blackName, whiteName, resultText,
   };
 }

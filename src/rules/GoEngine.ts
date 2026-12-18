@@ -1,235 +1,93 @@
 import {
-  BLACK,
-  WHITE,
-  EMPTY,
-  BoardSize,
-  Coord,
-  GameConfig,
-  GamePhase,
-  GameResult,
-  MoveRecord,
-  MoveValidation,
-  PlayerColor,
-  StoneColor,
-  opponentColor,
+  BLACK, WHITE, EMPTY, BoardEngine, BoardSize, BoardSnapshot, Coord,
+  GameConfig, GamePhase, GameResult, MoveRecord, MoveValidation,
+  PlayerColor, SetupStone, StoneColor, opponentColor,
 } from './types';
-import { computeBoardHash, stoneZobristKey } from './zobrist';
+import { GoBoardKernel, ChainInfo, inspectChain } from './goBoardKernel';
+import { formatEndResultText, getIllegalReasonKorean } from './messages';
+import { coordToLabel, getHandicapCoordinates, getStarPoints } from './topology';
+import { combineHash, writeBoardHashDual } from './zobrist';
 
-const GO_LETTERS = 'ABCDEFGHJKLMNOPQRST';
+export { coordToLabel, getStarPoints, getHandicapCoordinates, inspectChain };
+export type { ChainInfo };
 
-export function coordToLabel(x: number, y: number, size: BoardSize): string {
-  const col = GO_LETTERS[x] ?? '?';
-  const row = size - y;
-  return `${col}${row}`;
-}
-
-export function getStarPoints(size: BoardSize): Coord[] {
-  if (size === 19) {
-    const pts = [3, 9, 15];
-    const res: Coord[] = [];
-    for (const y of pts) for (const x of pts) res.push({ x, y });
-    return res;
-  }
-  if (size === 15) {
-    return [
-      { x: 3, y: 3 },
-      { x: 11, y: 3 },
-      { x: 7, y: 7 },
-      { x: 3, y: 11 },
-      { x: 11, y: 11 },
-    ];
-  }
-  if (size === 13) {
-    const pts = [3, 6, 9];
-    const res: Coord[] = [];
-    for (const y of pts) for (const x of pts) res.push({ x, y });
-    return res;
-  }
-  // 9x9
-  return [
-    { x: 2, y: 2 },
-    { x: 6, y: 2 },
-    { x: 4, y: 4 },
-    { x: 2, y: 6 },
-    { x: 6, y: 6 },
-  ];
-}
-
-export function getHandicapCoordinates(size: BoardSize, handicap: number): Coord[] {
-  if (handicap < 2) return [];
-  const clamped = Math.min(9, Math.max(2, Math.floor(handicap)));
-
-  const low = size === 9 ? 2 : 3;
-  const mid = Math.floor(size / 2);
-  const high = size - 1 - low;
-
-  const upperRight: Coord = { x: high, y: low };
-  const lowerLeft: Coord = { x: low, y: high };
-  const lowerRight: Coord = { x: high, y: high };
-  const upperLeft: Coord = { x: low, y: low };
-  const center: Coord = { x: mid, y: mid };
-  const leftSide: Coord = { x: low, y: mid };
-  const rightSide: Coord = { x: high, y: mid };
-  const topSide: Coord = { x: mid, y: low };
-  const bottomSide: Coord = { x: mid, y: high };
-
-  switch (clamped) {
-    case 2:
-      return [upperRight, lowerLeft];
-    case 3:
-      return [upperRight, lowerLeft, lowerRight];
-    case 4:
-      return [upperRight, lowerLeft, lowerRight, upperLeft];
-    case 5:
-      return [upperRight, lowerLeft, lowerRight, upperLeft, center];
-    case 6:
-      return [upperRight, lowerLeft, lowerRight, upperLeft, leftSide, rightSide];
-    case 7:
-      return [upperRight, lowerLeft, lowerRight, upperLeft, leftSide, rightSide, center];
-    case 8:
-      return [upperRight, lowerLeft, lowerRight, upperLeft, leftSide, rightSide, topSide, bottomSide];
-    case 9:
-    default:
-      return [
-        upperRight,
-        lowerLeft,
-        lowerRight,
-        upperLeft,
-        leftSide,
-        rightSide,
-        topSide,
-        bottomSide,
-        center,
-      ];
-  }
-}
-
-export interface ChainInfo {
-  stones: number[]; // flat indices
-  liberties: Set<number>; // flat indices of empty neighbors
-}
-
-export function inspectChain(board: Uint8Array, size: BoardSize, startIdx: number): ChainInfo {
-  const targetColor = board[startIdx];
-  const stones: number[] = [];
-  const liberties = new Set<number>();
-  if (targetColor === EMPTY) {
-    return { stones, liberties };
-  }
-
-  const visited = new Uint8Array(size * size);
-  const stack: number[] = [startIdx];
-  visited[startIdx] = 1;
-
-  while (stack.length > 0) {
-    const idx = stack.pop()!;
-    stones.push(idx);
-    const x = idx % size;
-    const y = (idx - x) / size;
-
-    // 4 orthogonal neighbors
-    if (x > 0) {
-      const n = idx - 1;
-      const c = board[n];
-      if (c === EMPTY) liberties.add(n);
-      else if (c === targetColor && !visited[n]) {
-        visited[n] = 1;
-        stack.push(n);
-      }
-    }
-    if (x < size - 1) {
-      const n = idx + 1;
-      const c = board[n];
-      if (c === EMPTY) liberties.add(n);
-      else if (c === targetColor && !visited[n]) {
-        visited[n] = 1;
-        stack.push(n);
-      }
-    }
-    if (y > 0) {
-      const n = idx - size;
-      const c = board[n];
-      if (c === EMPTY) liberties.add(n);
-      else if (c === targetColor && !visited[n]) {
-        visited[n] = 1;
-        stack.push(n);
-      }
-    }
-    if (y < size - 1) {
-      const n = idx + size;
-      const c = board[n];
-      if (c === EMPTY) liberties.add(n);
-      else if (c === targetColor && !visited[n]) {
-        visited[n] = 1;
-        stack.push(n);
-      }
-    }
-  }
-
-  return { stones, liberties };
-}
-
-export class GoEngine {
+export class GoEngine implements BoardEngine {
   public config: GameConfig;
   public size: BoardSize;
   public board: Uint8Array;
-  public currentTurn: PlayerColor;
-  public phase: GamePhase;
+  public currentTurn: PlayerColor = BLACK;
+  public phase: GamePhase = 'playing';
   public koPoint: Coord | null = null;
-  public captures = { black: 0, white: 0 }; // stones captured BY black / BY white
+  public captures = { black: 0, white: 0 };
   public consecutivePasses = 0;
   public history: MoveRecord[] = [];
   public initialBoard: Uint8Array;
-  public initialHash: bigint;
-  public currentHash: bigint;
-  public positionHashes: Set<bigint>;
+  public initialHash = 0n;
+  public currentHash = 0n;
+  public positionHashes = new Set<bigint>();
   public handicapStones: Coord[] = [];
   public result: GameResult | null = null;
+
+  private kernel: GoBoardKernel;
+  private hashBuf = new Uint32Array(2);
+  private initialHashHi = 0;
+  private initialHashLo = 0;
+  private currentHashHi = 0;
+  private currentHashLo = 0;
+  private hashLoSet = new Set<number>();
+  private historyHashHi: number[] = [];
+  private historyHashLo: number[] = [];
+  private readonly superkoChecker = (hi: number, lo: number): boolean => this.hasDualHash(hi, lo);
 
   constructor(config: GameConfig) {
     this.config = { ...config };
     this.size = config.boardSize;
     this.board = new Uint8Array(this.size * this.size);
     this.initialBoard = new Uint8Array(this.size * this.size);
-    this.currentTurn = BLACK;
-    this.phase = 'playing';
-    this.positionHashes = new Set<bigint>();
-    this.initialHash = 0n;
-    this.currentHash = 0n;
-
+    this.kernel = new GoBoardKernel(this.size);
     this.reset(config);
   }
 
-  public reset(newConfig?: Partial<GameConfig>): void {
-    if (newConfig) {
-      this.config = { ...this.config, ...newConfig };
-    }
-    this.size = this.config.boardSize;
-    this.board = new Uint8Array(this.size * this.size);
+  private hasDualHash(hi: number, lo: number): boolean {
+    return this.hashLoSet.has(lo >>> 0) && this.positionHashes.has(combineHash(hi, lo));
+  }
+
+  private recordInitialState(): void {
     this.koPoint = null;
     this.captures = { black: 0, white: 0 };
     this.consecutivePasses = 0;
     this.history = [];
     this.result = null;
     this.phase = 'playing';
+    this.initialBoard = new Uint8Array(this.board);
+    writeBoardHashDual(this.board, this.size, this.hashBuf);
+    this.initialHashHi = this.currentHashHi = this.hashBuf[0];
+    this.initialHashLo = this.currentHashLo = this.hashBuf[1];
+    this.initialHash = this.currentHash = combineHash(this.initialHashHi, this.initialHashLo);
+    this.positionHashes = new Set<bigint>([this.initialHash]);
+    this.hashLoSet = new Set<number>([this.initialHashLo]);
+    this.historyHashHi = [];
+    this.historyHashLo = [];
+  }
 
-    // Place handicap stones if >= 2
+  public reset(newConfig?: Partial<GameConfig>): void {
+    if (newConfig) this.config = { ...this.config, ...newConfig };
+    this.size = this.config.boardSize;
+    if (this.kernel.size !== this.size) this.kernel = new GoBoardKernel(this.size);
+    this.board = new Uint8Array(this.size * this.size);
     this.handicapStones = [];
+
     if (this.config.handicap >= 2) {
       const coords = getHandicapCoordinates(this.size, this.config.handicap);
       for (const pt of coords) {
         this.board[pt.y * this.size + pt.x] = BLACK;
         this.handicapStones.push(pt);
       }
-      this.currentTurn = WHITE; // White plays first in handicap Baduk
+      this.currentTurn = WHITE;
     } else {
       this.currentTurn = BLACK;
     }
-
-    this.initialBoard = new Uint8Array(this.board);
-    this.initialHash = computeBoardHash(this.board, this.size);
-    this.currentHash = this.initialHash;
-    this.positionHashes = new Set<bigint>([this.initialHash]);
+    this.recordInitialState();
   }
 
   public getStone(x: number, y: number): StoneColor {
@@ -237,190 +95,119 @@ export class GoEngine {
     return this.board[y * this.size + x] as StoneColor;
   }
 
+  public setSetupStones(stones: ReadonlyArray<SetupStone>): void {
+    for (let i = 0; i < stones.length; i++) {
+      const st = stones[i];
+      if (st.x >= 0 && st.x < this.size && st.y >= 0 && st.y < this.size) this.board[st.y * this.size + st.x] = st.color;
+    }
+    this.recordInitialState();
+  }
+
   public setCustomSetupStone(x: number, y: number, color: StoneColor): void {
     if (x < 0 || x >= this.size || y < 0 || y >= this.size) return;
     this.board[y * this.size + x] = color;
-    this.initialBoard = new Uint8Array(this.board);
-    this.initialHash = computeBoardHash(this.board, this.size);
-    this.currentHash = this.initialHash;
-    this.positionHashes = new Set<bigint>([this.initialHash]);
+    this.recordInitialState();
+  }
+
+  private runProbe(x: number, y: number, color: PlayerColor, commit: boolean): boolean {
+    const len = this.history.length;
+    const hasPrev = len > 0;
+    const prevHi = len === 1 ? this.initialHashHi : len >= 2 ? this.historyHashHi[len - 2] : 0;
+    const prevLo = len === 1 ? this.initialHashLo : len >= 2 ? this.historyHashLo[len - 2] : 0;
+    const koIdx = this.koPoint ? this.koPoint.y * this.size + this.koPoint.x : -1;
+    const enforceSuperko = this.config.ruleset === 'chinese' || this.config.superko;
+    return this.kernel.probeMove(
+      this.board, y * this.size + x, color, this.currentHashHi, this.currentHashLo,
+      koIdx, prevHi, prevLo, hasPrev, enforceSuperko ? this.superkoChecker : null, commit
+    );
+  }
+
+  private buildCapturedCoords(): Coord[] {
+    const len = this.kernel.captureLen;
+    if (len === 0) return [];
+    const coords: Coord[] = new Array(len);
+    for (let i = 0; i < len; i++) {
+      const cIdx = this.kernel.captureBuf[i];
+      const cx = cIdx % this.size;
+      coords[i] = { x: cx, y: (cIdx - cx) / this.size };
+    }
+    return coords;
+  }
+
+  public canPlay(x: number, y: number, color: PlayerColor = this.currentTurn): boolean {
+    if (this.phase !== 'playing' || x < 0 || x >= this.size || y < 0 || y >= this.size) return false;
+    return this.runProbe(x, y, color, false);
   }
 
   public validateMove(x: number, y: number, color: PlayerColor = this.currentTurn): MoveValidation {
-    if (this.phase !== 'playing') {
-      return { valid: false, reason: 'GAME_NOT_ACTIVE' };
-    }
-    if (x < 0 || x >= this.size || y < 0 || y >= this.size) {
-      return { valid: false, reason: 'OUT_OF_BOUNDS' };
-    }
+    if (this.phase !== 'playing') return { valid: false, reason: 'GAME_NOT_ACTIVE' };
+    if (x < 0 || x >= this.size || y < 0 || y >= this.size) return { valid: false, reason: 'OUT_OF_BOUNDS' };
+    if (!this.runProbe(x, y, color, true)) return { valid: false, reason: this.kernel.lastFailReason };
 
-    const idx = y * this.size + x;
-    if (this.board[idx] !== EMPTY) {
-      return { valid: false, reason: 'OCCUPIED' };
-    }
-
-    // Immediate Simple Ko check
-    if (this.koPoint && this.koPoint.x === x && this.koPoint.y === y) {
-      return { valid: false, reason: 'KO' };
-    }
-
-    const opp = opponentColor(color);
-    const nextBoard = new Uint8Array(this.board);
-    nextBoard[idx] = color;
-    let nextHash = this.currentHash ^ stoneZobristKey(idx, color);
-
-    // Count adjacent stones for acoustic feedback & collect zero-liberty opponent chains
-    const neighbors: number[] = [];
-    if (x > 0) neighbors.push(idx - 1);
-    if (x < this.size - 1) neighbors.push(idx + 1);
-    if (y > 0) neighbors.push(idx - this.size);
-    if (y < this.size - 1) neighbors.push(idx + this.size);
-
-    let adjacentOpponentCount = 0;
-    let adjacentTotalCount = 0;
-    const capturedIndices = new Set<number>();
-
-    for (const nIdx of neighbors) {
-      const nColor = this.board[nIdx];
-      if (nColor !== EMPTY) {
-        adjacentTotalCount++;
-        if (nColor === opp) adjacentOpponentCount++;
-      }
-
-      if (nextBoard[nIdx] === opp) {
-        const oppChain = inspectChain(nextBoard, this.size, nIdx);
-        if (oppChain.liberties.size === 0) {
-          for (const capIdx of oppChain.stones) {
-            nextBoard[capIdx] = EMPTY;
-            nextHash ^= stoneZobristKey(capIdx, opp);
-            capturedIndices.add(capIdx);
-          }
-        }
-      }
-    }
-
-    // Step 2: Check suicide AFTER removing captured opponent stones
-    const ownChain = inspectChain(nextBoard, this.size, idx);
-    if (ownChain.liberties.size === 0) {
-      return { valid: false, reason: 'SUICIDE' };
-    }
-
-    // Step 3: Check Simple Ko via previous position hash (1-move recapture)
-    const prevHash =
-      this.history.length >= 1
-        ? this.history.length >= 2
-          ? this.history[this.history.length - 2].hashAfter
-          : this.initialHash
-        : null;
-
-    if (prevHash !== null && nextHash === prevHash) {
-      return { valid: false, reason: 'KO' };
-    }
-
-    // Step 4: Check Positional Superko (mandatory in Chinese rules, optional/enabled in Korean rules to prevent infinite cycles)
-    const enforceSuperko = this.config.ruleset === 'chinese' || this.config.superko;
-    if (enforceSuperko && this.positionHashes.has(nextHash)) {
-      return { valid: false, reason: 'SUPERKO' };
-    }
-
-    // Determine next Simple Ko point:
-    // Occurs strictly when a single stone was placed (ownChain.stones.length === 1),
-    // ownChain now has exactly 1 liberty, and exactly 1 opponent stone was captured.
-    let nextKoPoint: Coord | null = null;
-    if (capturedIndices.size === 1 && ownChain.stones.length === 1 && ownChain.liberties.size === 1) {
-      const [capIdx] = Array.from(capturedIndices);
-      nextKoPoint = {
-        x: capIdx % this.size,
-        y: Math.floor(capIdx / this.size),
-      };
-    }
-
-    const capturedCoords: Coord[] = Array.from(capturedIndices).map((cIdx) => ({
-      x: cIdx % this.size,
-      y: Math.floor(cIdx / this.size),
-    }));
+    const capturedCoords = this.buildCapturedCoords();
+    const resultingBoard = new Uint8Array(this.board);
+    const resultingHash = combineHash(this.kernel.nextHashHi, this.kernel.nextHashLo);
+    const koIdx = this.kernel.nextKoIdx;
+    const nextKoPoint = koIdx >= 0 ? { x: koIdx % this.size, y: Math.floor(koIdx / this.size) } : null;
+    this.kernel.rollback(this.board, y * this.size + x, opponentColor(color), this.currentHashHi, this.currentHashLo);
 
     return {
-      valid: true,
-      capturedCoords,
-      resultingBoard: nextBoard,
-      resultingHash: nextHash,
-      nextKoPoint,
-      adjacentOpponentCount,
-      adjacentTotalCount,
+      valid: true, capturedCoords, resultingBoard, resultingHash, nextKoPoint,
+      adjacentOpponentCount: this.kernel.adjacentOpponentCount,
+      adjacentTotalCount: this.kernel.adjacentTotalCount,
     };
   }
 
   public playMove(x: number, y: number): MoveValidation & { record?: MoveRecord } {
-    const check = this.validateMove(x, y, this.currentTurn);
-    if (!check.valid || !check.resultingBoard || check.resultingHash === undefined) {
-      return check;
-    }
-
+    if (this.phase !== 'playing') return { valid: false, reason: 'GAME_NOT_ACTIVE' };
+    if (x < 0 || x >= this.size || y < 0 || y >= this.size) return { valid: false, reason: 'OUT_OF_BOUNDS' };
     const color = this.currentTurn;
-    const boardBefore = new Uint8Array(this.board);
-    this.board = check.resultingBoard;
-    this.currentHash = check.resultingHash;
+    if (!this.runProbe(x, y, color, true)) return { valid: false, reason: this.kernel.lastFailReason };
+
+    const captured = this.buildCapturedCoords();
+    const koIdx = this.kernel.nextKoIdx;
+    const nextKoPoint = koIdx >= 0 ? { x: koIdx % this.size, y: Math.floor(koIdx / this.size) } : null;
+
+    this.currentHashHi = this.kernel.nextHashHi;
+    this.currentHashLo = this.kernel.nextHashLo;
+    this.currentHash = combineHash(this.currentHashHi, this.currentHashLo);
     this.positionHashes.add(this.currentHash);
-    this.koPoint = check.nextKoPoint ?? null;
+    this.hashLoSet.add(this.currentHashLo);
+    this.koPoint = nextKoPoint;
     this.consecutivePasses = 0;
-
-    const captured = check.capturedCoords ?? [];
-    if (color === BLACK) {
-      this.captures.black += captured.length;
-    } else {
-      this.captures.white += captured.length;
-    }
-
-    const record: MoveRecord = {
-      moveNumber: this.history.length + 1,
-      color,
-      coord: { x, y },
-      captured,
-      koPointAfter: this.koPoint ? { ...this.koPoint } : null,
-      boardBefore,
-      boardAfter: new Uint8Array(this.board),
-      capturesAfter: { ...this.captures },
-      hashAfter: this.currentHash,
-      consecutivePasses: 0,
-      timestamp: Date.now(),
-    };
-
-    this.history.push(record);
+    if (color === BLACK) this.captures.black += captured.length;
+    else this.captures.white += captured.length;
+    const record = this.pushRecord(color, { x, y }, captured);
     this.currentTurn = opponentColor(color);
+    return {
+      valid: true, capturedCoords: captured, resultingBoard: record.boardAfter,
+      resultingHash: this.currentHash, nextKoPoint,
+      adjacentOpponentCount: this.kernel.adjacentOpponentCount,
+      adjacentTotalCount: this.kernel.adjacentTotalCount, record,
+    };
+  }
 
-    return { ...check, record };
+  private pushRecord(color: PlayerColor, coord: Coord | null, captured: Coord[]): MoveRecord {
+    const record: MoveRecord = {
+      moveNumber: this.history.length + 1, color, coord, captured,
+      koPointAfter: this.koPoint ? { ...this.koPoint } : null,
+      boardAfter: new Uint8Array(this.board), capturesAfter: { ...this.captures },
+      hashAfter: this.currentHash, consecutivePasses: this.consecutivePasses, timestamp: Date.now(),
+    };
+    this.history.push(record);
+    this.historyHashHi.push(this.currentHashHi);
+    this.historyHashLo.push(this.currentHashLo);
+    return record;
   }
 
   public pass(): MoveRecord | null {
     if (this.phase !== 'playing') return null;
-
     const color = this.currentTurn;
-    const boardBefore = new Uint8Array(this.board);
-    this.koPoint = null; // Passing clears immediate Ko threat restriction
+    this.koPoint = null;
     this.consecutivePasses += 1;
-
-    const record: MoveRecord = {
-      moveNumber: this.history.length + 1,
-      color,
-      coord: null,
-      captured: [],
-      koPointAfter: null,
-      boardBefore,
-      boardAfter: new Uint8Array(this.board),
-      capturesAfter: { ...this.captures },
-      hashAfter: this.currentHash,
-      consecutivePasses: this.consecutivePasses,
-      timestamp: Date.now(),
-    };
-
-    this.history.push(record);
+    const record = this.pushRecord(color, null, []);
     this.currentTurn = opponentColor(color);
-
-    if (this.consecutivePasses >= 2) {
-      this.phase = 'scoring';
-    }
-
+    if (this.consecutivePasses >= 2) this.phase = 'scoring';
     return record;
   }
 
@@ -431,112 +218,65 @@ export class GoEngine {
     }
   }
 
-  public resign(resigningColor: PlayerColor): GameResult {
-    const winner = opponentColor(resigningColor);
-    const winnerLabel = winner === BLACK ? '흑' : '백';
+  private finishBy(color: PlayerColor, reason: 'resign' | 'timeout'): GameResult {
+    if (this.phase === 'finished' && this.result) return this.result;
+    const winner = opponentColor(color);
     this.phase = 'finished';
-    this.result = {
-      winner,
-      reason: 'resign',
-      summaryText: `${winnerLabel} 불계승`,
-    };
+    this.result = { winner, reason, summaryText: formatEndResultText(winner, reason, 'baduk') };
     return this.result;
   }
+  public resign(resigningColor: PlayerColor): GameResult { return this.finishBy(resigningColor, 'resign'); }
+  public timeout(timedOutColor: PlayerColor): GameResult { return this.finishBy(timedOutColor, 'timeout'); }
 
-  public timeout(timedOutColor: PlayerColor): GameResult {
-    const winner = opponentColor(timedOutColor);
-    const winnerLabel = winner === BLACK ? '흑' : '백';
-    this.phase = 'finished';
-    this.result = {
-      winner,
-      reason: 'timeout',
-      summaryText: `${winnerLabel} 시간승`,
-    };
-    return this.result;
-  }
-
-  public finalizeScoreResult(result: GameResult): void {
-    this.phase = 'finished';
-    this.result = result;
-  }
+  public finalizeScoreResult(result: GameResult): void { this.phase = 'finished'; this.result = result; }
+  public getIllegalReasonKorean(reason?: string): string { return getIllegalReasonKorean(reason); }
 
   public undo(steps = 1): boolean {
     if (this.history.length === 0 || steps <= 0) return false;
-    const actualSteps = Math.min(steps, this.history.length);
-    const targetLen = this.history.length - actualSteps;
-
-    this.history = this.history.slice(0, targetLen);
+    const targetLen = this.history.length - Math.min(steps, this.history.length);
+    this.history.length = targetLen;
+    this.historyHashHi.length = targetLen;
+    this.historyHashLo.length = targetLen;
     this.result = null;
     this.phase = 'playing';
+    this.positionHashes = new Set<bigint>([this.initialHash]);
+    this.hashLoSet = new Set<number>([this.initialHashLo]);
 
-    if (this.history.length === 0) {
+    if (targetLen === 0) {
       this.board = new Uint8Array(this.initialBoard);
+      this.currentHashHi = this.initialHashHi;
+      this.currentHashLo = this.initialHashLo;
       this.currentHash = this.initialHash;
       this.koPoint = null;
       this.captures = { black: 0, white: 0 };
       this.consecutivePasses = 0;
       this.currentTurn = this.config.handicap >= 2 ? WHITE : BLACK;
-      this.positionHashes = new Set<bigint>([this.initialHash]);
     } else {
-      const last = this.history[this.history.length - 1];
+      const last = this.history[targetLen - 1];
       this.board = new Uint8Array(last.boardAfter);
+      this.currentHashHi = this.historyHashHi[targetLen - 1];
+      this.currentHashLo = this.historyHashLo[targetLen - 1];
       this.currentHash = last.hashAfter;
       this.koPoint = last.koPointAfter ? { ...last.koPointAfter } : null;
       this.captures = { ...last.capturesAfter };
       this.consecutivePasses = last.consecutivePasses;
       this.currentTurn = opponentColor(last.color);
-
-      this.positionHashes = new Set<bigint>([this.initialHash]);
-      for (const rec of this.history) {
-        this.positionHashes.add(rec.hashAfter);
+      for (let i = 0; i < targetLen; i++) {
+        this.positionHashes.add(this.history[i].hashAfter);
+        this.hashLoSet.add(this.historyHashLo[i]);
       }
     }
-
     return true;
   }
 
-  public getSnapshotAtMove(moveNumber: number): {
-    board: Uint8Array;
-    captures: { black: number; white: number };
-    lastMove: MoveRecord | null;
-    nextTurn: PlayerColor;
-  } {
+  public getSnapshotAtMove(moveNumber: number): BoardSnapshot {
     if (moveNumber <= 0 || this.history.length === 0) {
       return {
-        board: new Uint8Array(this.initialBoard),
-        captures: { black: 0, white: 0 },
-        lastMove: null,
-        nextTurn: this.config.handicap >= 2 ? WHITE : BLACK,
+        board: new Uint8Array(this.initialBoard), captures: { black: 0, white: 0 },
+        lastMove: null, nextTurn: this.config.handicap >= 2 ? WHITE : BLACK,
       };
     }
-    const clamped = Math.min(moveNumber, this.history.length);
-    const rec = this.history[clamped - 1];
-    return {
-      board: new Uint8Array(rec.boardAfter),
-      captures: { ...rec.capturesAfter },
-      lastMove: rec,
-      nextTurn: opponentColor(rec.color),
-    };
-  }
-
-  public getIllegalReasonKorean(reason?: string): string {
-    switch (reason) {
-      case 'KO':
-        return '패(Ko) 자리입니다. 딴 곳에 패감을 쓴 뒤 따낼 수 있습니다.';
-      case 'SUPERKO':
-        return '동형반복(초패) 금지 자리입니다.';
-      case 'SUICIDE':
-        return '활로가 없는 자살수 자리에는 착수할 수 없습니다.';
-      case 'OCCUPIED':
-        return '이미 돌이 놓여 있는 자리입니다.';
-      case 'DOUBLE_THREE':
-        return '렌주룰 흑 금수(삼삼 · 3·3) 자리에는 착수할 수 없습니다.';
-      case 'DOUBLE_FOUR':
-        return '렌주룰 흑 금수(사사 · 4·4) 자리에는 착수할 수 없습니다.';
-      case 'OVERLINE':
-        return '렌주룰 흑 금수(장목 · 6목 이상) 자리에는 착수할 수 없습니다.';
-      default:
-        return '착수할 수 없는 자리입니다.';
-    }
+    const rec = this.history[Math.min(moveNumber, this.history.length) - 1];
+    return { board: new Uint8Array(rec.boardAfter), captures: { ...rec.capturesAfter }, lastMove: rec, nextTurn: opponentColor(rec.color) };
   }
 }

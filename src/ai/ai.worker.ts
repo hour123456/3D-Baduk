@@ -1,61 +1,122 @@
-import { AISearchRequest, AISearchResult, MctsEngine } from './MctsEngine';
-import { GomokuAI } from './GomokuAI';
-import { ensureKataGoModelLoaded, hydrateKataGoModelFromBytes } from './katago/KataGoWeights';
+import { BadukMctsEngine } from './baduk/BadukMctsEngine';
+import { GomokuEngineAI } from './omok/GomokuEngineAI';
+import { CancelToken, createCancelToken } from './core/TimeBudget';
+import {
+  ensureKataGoModelLoaded,
+  gunzipModelBytes,
+  hydrateKataGoModelFromBytes,
+  isGzipBytes,
+} from './katago/KataGoModelStore';
+import type { MainToWorkerMessage, WorkerToMainMessage } from './types';
 
-type WorkerRequestMessage =
-  | { type: 'hydrateWeights'; bytes: Uint8Array }
-  | { id: number; payload: AISearchRequest };
+let badukEngine: BadukMctsEngine | null = null;
+let gomokuEngine: GomokuEngineAI | null = null;
+let hydrationPromise: Promise<boolean> | null = null;
+let activeId = -1;
+let activeCancelToken: CancelToken | null = null;
+const cancelledIds = new Set<number>();
 
-interface WorkerResponseMessage {
-  id: number;
-  result: AISearchResult;
+function getBadukEngine(): BadukMctsEngine {
+  if (!badukEngine) badukEngine = new BadukMctsEngine();
+  return badukEngine;
 }
 
-const goEngine = new MctsEngine();
-const gomokuAI = new GomokuAI();
-let hydrationPromise: Promise<void> | null = null;
+function getGomokuEngine(): GomokuEngineAI {
+  if (!gomokuEngine) gomokuEngine = new GomokuEngineAI();
+  return gomokuEngine;
+}
 
-async function hydrateWeightsBytes(bytes: Uint8Array): Promise<void> {
+function markCancelled(id: number): void {
+  if (cancelledIds.size >= 64) {
+    const oldest = cancelledIds.values().next().value;
+    if (oldest !== undefined) cancelledIds.delete(oldest);
+  }
+  cancelledIds.add(id);
+}
+
+function post(msg: WorkerToMainMessage): void {
+  self.postMessage(msg);
+}
+
+async function hydrateWeightsBytes(bytes: Uint8Array): Promise<boolean> {
   try {
-    let raw = bytes;
-    if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
-      if (typeof DecompressionStream !== 'undefined') {
-        const stream = new Blob([raw as unknown as BlobPart])
-          .stream()
-          .pipeThrough(new DecompressionStream('gzip'));
-        raw = new Uint8Array(await new Response(stream).arrayBuffer());
-      }
-    }
+    const raw = isGzipBytes(bytes) ? await gunzipModelBytes(bytes) : bytes;
     hydrateKataGoModelFromBytes(raw);
+    return true;
   } catch {
-    // Ignore invalid weight bytes; ensureKataGoModelLoaded handles fallback
+    return false;
   }
 }
 
-self.onmessage = async (event: MessageEvent<WorkerRequestMessage>) => {
+self.onmessage = async (event: MessageEvent<MainToWorkerMessage>) => {
   const data = event.data;
-  if ('type' in data) {
-    if (data.type === 'hydrateWeights' && data.bytes instanceof Uint8Array && data.bytes.byteLength > 0) {
+
+  if ('type' in data && data.type === 'hydrateWeights') {
+    if (data.bytes instanceof Uint8Array && data.bytes.byteLength > 0) {
       hydrationPromise = hydrateWeightsBytes(data.bytes);
-      await hydrationPromise;
+      const ok = await hydrationPromise;
+      post({ type: 'hydrated', ok });
+    } else {
+      post({ type: 'hydrated', ok: false });
     }
     return;
   }
 
-  const { id, payload } = data;
-  if (payload.gameType !== 'omok') {
-    try {
-      if (hydrationPromise) {
-        await hydrationPromise;
+  if ('type' in data && data.type === 'cancel') {
+    if (data.id === undefined) {
+      activeCancelToken?.cancel();
+    } else {
+      markCancelled(data.id);
+      if (data.id === activeId) {
+        activeCancelToken?.cancel();
       }
-      await ensureKataGoModelLoaded();
-    } catch {
-      // Allow MctsEngine to proceed cleanly even if weights fail to load
     }
+    return;
   }
 
-  const result =
-    payload.gameType === 'omok' ? gomokuAI.chooseMove(payload) : goEngine.chooseMove(payload);
-  const response: WorkerResponseMessage = { id, result };
-  self.postMessage(response);
+  const { id, payload, cancelFlag } = data;
+  if (cancelledIds.delete(id)) {
+    post({ type: 'cancelled', id });
+    return;
+  }
+
+  const cancelToken = createCancelToken(cancelFlag);
+  activeId = id;
+  activeCancelToken = cancelToken;
+
+  try {
+    if (payload.gameType !== 'omok') {
+      try {
+        if (hydrationPromise) await hydrationPromise;
+        await ensureKataGoModelLoaded();
+      } catch {
+        // Proceed cleanly; BadukMctsEngine falls back to heuristics if model load fails
+      }
+    }
+
+    if (cancelToken.isCancelled() || cancelledIds.delete(id)) {
+      post({ type: 'cancelled', id });
+      return;
+    }
+
+    const result =
+      payload.gameType === 'omok'
+        ? getGomokuEngine().chooseMove(payload, cancelToken)
+        : getBadukEngine().chooseMove(payload, cancelToken);
+
+    if (cancelToken.isCancelled() || cancelledIds.delete(id)) {
+      post({ type: 'cancelled', id });
+      return;
+    }
+
+    post({ type: 'result', id, result });
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    post({ type: 'error', id, error });
+  } finally {
+    if (activeId === id) {
+      activeId = -1;
+      activeCancelToken = null;
+    }
+  }
 };

@@ -31,9 +31,13 @@ jobs:
       - name: Configure Pages
         uses: actions/configure-pages@v5
       - name: Install dependencies
-        run: npm install
+        run: npm ci
+      - name: Run unit tests
+        run: npm test
       - name: Build Vite bundle
         run: npm run build
+      - name: Verify isolation
+        run: npm run verify:isolation
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:

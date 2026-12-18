@@ -1,147 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { BLACK, GameConfig, WHITE } from '../../rules/types';
-import { ProfileManager, sanitizeNickname } from '../../profile/ProfileManager';
+import { BLACK, GameConfig } from '../../rules/types';
 import { SettingsManager } from '../../settings/SettingsManager';
 import { BowlPhysicsParticle, StonePhysicsWorld } from '../../scene/StonePhysicsWorld';
-import { mqttTopicMatches } from '../MultiBrokerTransport';
-import { OnlineMatchCallbacks, OnlineMatchManager } from '../OnlineMatchManager';
+import { OnlineMatchManager } from '../OnlineMatchManager';
+import { OnlineRoleInfo, PresenceStats, RoomSummary, SyncSnapshotPayload } from '../types';
 import {
-  OnlineRoleInfo,
-  OnlineTransport,
-  OnlineTransportStatus,
-  PresenceStats,
-  RoomSummary,
-  SyncSnapshotPayload,
-} from '../types';
-
-class InMemoryBrokerHub {
-  public clients = new Set<MockTransport>();
-  public retained = new Map<string, unknown>();
-
-  public broadcast(sender: MockTransport, topic: string, data: unknown, retain: boolean): void {
-    if (retain) {
-      if (data === null) this.retained.delete(topic);
-      else this.retained.set(topic, data);
-    }
-    for (const c of this.clients) {
-      if (c === sender) continue;
-      c.deliverIfSubscribed(topic, data);
-    }
-  }
-}
-
-class MockTransport implements OnlineTransport {
-  private hub: InMemoryBrokerHub;
-  private connected = false;
-  private subs = new Set<string>();
-  private msgHandlers = new Set<(topic: string, data: unknown) => void>();
-  private statusHandlers = new Set<(s: OnlineTransportStatus, l: string) => void>();
-
-  constructor(hub: InMemoryBrokerHub) {
-    this.hub = hub;
-    this.hub.clients.add(this);
-  }
-
-  public async connect(): Promise<void> {
-    this.connected = true;
-    for (const h of this.statusHandlers) h('connected', 'MockHub');
-  }
-
-  public disconnect(): void {
-    this.connected = false;
-    this.subs.clear();
-  }
-
-  public isConnected(): boolean {
-    return this.connected;
-  }
-
-  public getBrokerLabel(): string {
-    return 'MockHub';
-  }
-
-  public async subscribe(topic: string): Promise<void> {
-    this.subs.add(topic);
-    for (const [retTopic, retVal] of this.hub.retained.entries()) {
-      if (mqttTopicMatches(topic, retTopic)) {
-        for (const fn of this.msgHandlers) fn(retTopic, retVal);
-      }
-    }
-  }
-
-  public async unsubscribe(topic: string): Promise<void> {
-    this.subs.delete(topic);
-  }
-
-  public publish(topic: string, data: unknown, options?: { retain?: boolean }): void {
-    const clone = data === null ? null : JSON.parse(JSON.stringify(data));
-    this.hub.broadcast(this, topic, clone, Boolean(options?.retain));
-  }
-
-  public deliverIfSubscribed(topic: string, data: unknown): void {
-    for (const pattern of this.subs) {
-      if (mqttTopicMatches(pattern, topic)) {
-        for (const fn of this.msgHandlers) fn(topic, data);
-        break;
-      }
-    }
-  }
-
-  public onMessage(handler: (topic: string, data: unknown) => void): () => void {
-    this.msgHandlers.add(handler);
-    return () => this.msgHandlers.delete(handler);
-  }
-
-  public onStatusChange(
-    handler: (status: OnlineTransportStatus, brokerLabel: string) => void
-  ): () => void {
-    this.statusHandlers.add(handler);
-    return () => this.statusHandlers.delete(handler);
-  }
-}
-
-function makeFakeProfile(clientId: string, nickname: string): ProfileManager {
-  let currentNick = nickname;
-  return {
-    getProfile: () => ({ clientId, nickname: currentNick }),
-    getClientId: () => clientId,
-    getNickname: () => currentNick,
-    setNickname: (n: string) => {
-      currentNick = sanitizeNickname(n) || currentNick;
-      return currentNick;
-    },
-    onChange: () => () => {},
-  } as unknown as ProfileManager;
-}
-
-function makeCallbacks(overrides: Partial<OnlineMatchCallbacks> = {}): OnlineMatchCallbacks {
-  return {
-    onStatusChange: () => {},
-    onPhaseChange: () => {},
-    onOpenRoomsUpdated: () => {},
-    onWaitingRoomReady: () => {},
-    onMatchStart: () => {},
-    onRemoteMove: () => {},
-    onRemotePass: () => {},
-    onRemoteDeadToggle: () => {},
-    onScoreAgreementChanged: () => {},
-    onScoreBothAgreed: () => {},
-    onRemoteScoreResume: () => {},
-    onRemoteResign: () => {},
-    onRemoteTimeout: () => {},
-    onUndoRequested: () => {},
-    onUndoResolved: () => {},
-    onRematchRequested: () => {},
-    onRematchDeclined: () => {},
-    onRemoteChat: () => {},
-    onOpponentLeft: () => {},
-    onLatencyUpdated: () => {},
-    onSyncRequested: () => null,
-    onSyncSnapshotReceived: () => {},
-    onError: () => {},
-    ...overrides,
-  };
-}
+  InMemoryBrokerHub,
+  MockTransport,
+  makeBaseCallbacks,
+  makeFakeProfile,
+} from './mockBroker';
 
 describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectate, Chat Isolation & Presence', () => {
   it('keeps settled bowl stone particles motionless and settles perturbed bowl stones quickly', () => {
@@ -187,9 +55,9 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
       },
     ];
 
-    // Resting well-spaced particles stay motionless when stepped
+    // Resting well-spaced particles stay motionless and return inactive when stepped
     for (let i = 0; i < 10; i++) {
-      world.stepContainerStones(particles, 0.016, 0.56, stoneR, 0.06);
+      expect(world.stepContainerStones(particles, 0.016, 0.56, stoneR, 0.06)).toBe(false);
     }
     expect(Math.hypot(particles[0].vx, particles[0].vy, particles[0].vz)).toBeLessThan(1e-6);
 
@@ -203,6 +71,138 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
     const residualSpeed = Math.hypot(particles[0].vx, particles[0].vy, particles[0].vz);
     expect(residualSpeed).toBeLessThan(0.015);
     expect(Math.abs(particles[0].rotX - particles[0].restRotX)).toBeLessThan(0.05);
+  });
+
+  it('nudges board stones directionally without recoil and settles within 0.02', () => {
+    const world = new StonePhysicsWorld({}, 0x1234abcd);
+    world.setMotionStyle('instant');
+    const stone = world.spawnPlacementBody({
+      key: '9,9',
+      color: BLACK,
+      targetX: 0,
+      targetZ: 0,
+      bowlX: 3,
+      bowlY: 0.4,
+      bowlZ: 1,
+      radius: 0.2,
+      halfHeight: 0.09,
+      jitterX: 0,
+      jitterZ: 0,
+      boardSurfaceY: 0,
+    });
+    expect(stone.angVz).toBe(0);
+    expect(world.nudgeStone(stone, 1, 0, 1.0)).toBe(true);
+    expect(stone.vx).toBeGreaterThan(0.2);
+    expect(Math.abs(stone.vz)).toBeLessThan(1e-6);
+
+    const prevX = stone.x;
+    world.stepBoardStones([stone], 1 / 60);
+    expect(stone.x).toBeGreaterThan(prevX);
+
+    const bowlStone: BowlPhysicsParticle = {
+      x: 0.1,
+      y: 0.05,
+      z: -0.05,
+      restX: 0,
+      restY: 0.04,
+      restZ: 0,
+      vx: 0.4,
+      vy: 0.2,
+      vz: -0.3,
+      rotX: 0,
+      rotY: 0,
+      rotZ: 0,
+      restRotX: 0,
+      restRotZ: 0,
+      angVx: 0,
+      angVz: 0,
+    };
+    for (let i = 0; i < 60; i++) {
+      world.stepContainerStones([bowlStone], 0.02, 0.36, 0.104, 0.045);
+    }
+    expect(Math.hypot(bowlStone.x - bowlStone.restX, bowlStone.z - bowlStone.restZ)).toBeLessThan(0.02);
+  });
+
+  it('maintains 60Hz vs 120Hz frame-rate-independent damping and O(1) awakeCount===0 idle early-out', () => {
+    const createScenario = () => {
+      const world = new StonePhysicsWorld({}, 0x5d19b307);
+      world.setMotionStyle('instant');
+      const boardStone = world.spawnPlacementBody({
+        key: '4,4',
+        color: BLACK,
+        targetX: 0,
+        targetZ: 0,
+        bowlX: 2,
+        bowlY: 0.4,
+        bowlZ: 1,
+        radius: 0.2,
+        halfHeight: 0.09,
+        jitterX: 0,
+        jitterZ: 0,
+        boardSurfaceY: 0,
+      });
+      world.nudgeStone(boardStone, 0.8, -0.6, 1.0);
+      const bowlStone: BowlPhysicsParticle = {
+        x: 0.08,
+        y: 0.06,
+        z: -0.05,
+        restX: 0,
+        restY: 0.04,
+        restZ: 0,
+        vx: 0.42,
+        vy: 0.25,
+        vz: -0.28,
+        rotX: 0.12,
+        rotY: 0,
+        rotZ: -0.09,
+        restRotX: 0,
+        restRotZ: 0,
+        angVx: 2.5,
+        angVz: -1.8,
+      };
+      return { world, boardStone, bowlStone };
+    };
+
+    const s60 = createScenario();
+    const s120 = createScenario();
+
+    // Step 0.25s mid-damping at 60Hz (15 frames) vs 120Hz (30 frames)
+    for (let i = 0; i < 15; i++) {
+      s60.world.stepBoardStones([s60.boardStone], 1 / 60);
+      s60.world.stepContainerStones([s60.bowlStone], 1 / 60, 0.45, 0.09, 0.05);
+    }
+    for (let i = 0; i < 30; i++) {
+      s120.world.stepBoardStones([s120.boardStone], 1 / 120);
+      s120.world.stepContainerStones([s120.bowlStone], 1 / 120, 0.45, 0.09, 0.05);
+    }
+
+    // Both fixed-1/240s worlds track the exact same damped trajectory
+    expect(Math.abs(s60.boardStone.x - s120.boardStone.x)).toBeLessThan(0.005);
+    expect(Math.abs(s60.boardStone.z - s120.boardStone.z)).toBeLessThan(0.005);
+    expect(Math.abs(s60.boardStone.vx - s120.boardStone.vx)).toBeLessThan(0.01);
+    expect(Math.abs(s60.boardStone.vz - s120.boardStone.vz)).toBeLessThan(0.01);
+    expect(Math.abs(s60.bowlStone.x - s120.bowlStone.x)).toBeLessThan(0.005);
+    expect(Math.abs(s60.bowlStone.z - s120.bowlStone.z)).toBeLessThan(0.005);
+    expect(Math.abs(s60.bowlStone.vx - s120.bowlStone.vx)).toBeLessThan(0.01);
+    expect(Math.abs(s60.bowlStone.rotX - s120.bowlStone.rotX)).toBeLessThan(0.01);
+
+    // Step until board stone sleeps completely (awakeCount === 0)
+    for (let i = 0; i < 180; i++) {
+      s60.world.stepBoardStones([s60.boardStone], 1 / 60);
+    }
+    expect(s60.world.getAwakeCount()).toBe(0);
+    expect(s60.world.stepBoardStones([s60.boardStone], 1 / 60)).toBe(0);
+
+    // Confirm O(1) idle early-out: direct un-flagged mutation is skipped while awakeCount === 0
+    s60.boardStone.vx = 0.5;
+    expect(s60.world.stepBoardStones([s60.boardStone], 1 / 60)).toBe(0);
+    expect(s60.boardStone.x).toBe(s60.boardStone.restX);
+
+    // nudgeStone() marks body moved + dirty, waking the solver and resuming integration
+    s60.boardStone.vx = 0;
+    expect(s60.world.nudgeStone(s60.boardStone, 1, 0, 1.0)).toBe(true);
+    expect(s60.world.stepBoardStones([s60.boardStone], 1 / 60)).toBeGreaterThan(0);
+    expect(s60.boardStone.x).toBeGreaterThan(s60.boardStone.restX);
   });
 
   it('persists and resets visualQuality, bloomEnabled and ornateFinishEnabled in SettingsManager', () => {
@@ -240,7 +240,7 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
     const host: OnlineMatchManager = new OnlineMatchManager(
       makeFakeProfile('sd_host_priv', '비공개방장'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onMatchStart: (cfg, role) => {
           hostMatch = { cfg, role };
         },
@@ -264,7 +264,7 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
     const guest = new OnlineMatchManager(
       makeFakeProfile('sd_guest_priv', '도전자'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onOpenRoomsUpdated: (rooms) => {
           lobbyRooms = rooms;
         },
@@ -283,7 +283,7 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
     const spectator = new OnlineMatchManager(
       makeFakeProfile('sd_spec_priv', '관전명인'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onSpectateStart: (cfg, _init, snapshot, count) => {
           spectateStarted = { cfg, snap: snapshot, count };
         },
@@ -382,6 +382,9 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
 
     await host.cancelMatchmakingOrRoom();
     await guest.cancelMatchmakingOrRoom();
+    spectator.dispose();
+    host.dispose();
+    guest.dispose();
   });
 
   it('strictly isolates player chat from spectators and spectator chat from match players', async () => {
@@ -398,10 +401,9 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
     const host = new OnlineMatchManager(
       makeFakeProfile('sd_p1', '흑기사'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onRemotePlayerChat: (_n, _c, t) => hostPlayerMsgs.push(t),
         onRemoteChat: (_n, _c, t) => {
-          // Verify legacy fallback doesn't fire separately unexpectedly
           void t;
         },
         onRemoteSpectatorChat: (_n, _id, t) => hostSpecMsgs.push(t),
@@ -410,7 +412,7 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
     const guest = new OnlineMatchManager(
       makeFakeProfile('sd_p2', '백선생'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onRemotePlayerChat: (_n, _c, t) => guestPlayerMsgs.push(t),
         onRemoteSpectatorChat: (_n, _id, t) => guestSpecMsgs.push(t),
       })
@@ -418,7 +420,7 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
     const spec1 = new OnlineMatchManager(
       makeFakeProfile('sd_s1', '관전1'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onRemotePlayerChat: (_n, _c, t) => spec1PlayerMsgs.push(t),
         onRemoteSpectatorChat: (_n, _id, t) => spec1SpecMsgs.push(t),
       })
@@ -426,7 +428,7 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
     const spec2 = new OnlineMatchManager(
       makeFakeProfile('sd_s2', '관전2'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onRemotePlayerChat: (_n, _c, t) => spec2PlayerMsgs.push(t),
         onRemoteSpectatorChat: (_n, _id, t) => spec2SpecMsgs.push(t),
       })
@@ -477,6 +479,10 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
     await spec2.cancelMatchmakingOrRoom();
     await host.cancelMatchmakingOrRoom();
     await guest.cancelMatchmakingOrRoom();
+    spec1.dispose();
+    spec2.dispose();
+    host.dispose();
+    guest.dispose();
   });
 
   it('tracks live web concurrent users accurately across multiple sessions', async () => {
@@ -486,7 +492,7 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
     const clientA = new OnlineMatchManager(
       makeFakeProfile('sd_web_a', '접속자A'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onPresenceUpdated: (s) => {
           latestStatsA = s;
         },
@@ -495,12 +501,12 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
     const clientB = new OnlineMatchManager(
       makeFakeProfile('sd_web_b', '접속자B'),
       new MockTransport(hub),
-      makeCallbacks()
+      makeBaseCallbacks()
     );
     const clientC = new OnlineMatchManager(
       makeFakeProfile('sd_web_c', '접속자C'),
       new MockTransport(hub),
-      makeCallbacks()
+      makeBaseCallbacks()
     );
 
     await clientA.startPresenceTracking();
@@ -519,5 +525,8 @@ describe('v3 Features: Touch-Only Bowl Physics, Settings, Private Rooms, Spectat
 
     clientA.stopPresenceTracking();
     clientB.stopPresenceTracking();
+    clientA.dispose();
+    clientB.dispose();
+    clientC.dispose();
   });
 });

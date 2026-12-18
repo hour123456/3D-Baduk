@@ -1,0 +1,179 @@
+/* Sudam (手談) v6.0 — Online Lobby, Waiting Room, Chat & Spectator Mode */
+@layer lobby {
+  /* Broker connection strip */
+  .online-status-strip {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 12px; color: var(--text-muted); background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--panel-border-subtle); padding: 7px var(--space-3);
+    border-radius: var(--radius-sm); margin-bottom: var(--space-3);
+  }
+  .online-status-left { display: inline-flex; align-items: center; gap: 7px; }
+  .status-indicator { width: 8px; height: 8px; border-radius: 50%; background: var(--text-dim); }
+  .status-indicator.connected { background: #63dfaf; box-shadow: 0 0 8px rgba(99, 223, 175, 0.8); }
+  .status-indicator.connecting { background: var(--gold); animation: pulseUrgent 0.7s infinite alternate; }
+  .status-indicator.error { background: var(--vermilion); }
+
+  .online-sub-box {
+    background: var(--panel-bg-inset); border: 1px solid var(--panel-border-subtle);
+    border-radius: var(--radius-md); padding: var(--space-4); margin-top: 10px;
+  }
+  .online-sub-desc { font-size: 12px; color: var(--text-muted); margin-bottom: 14px; line-height: 1.45; }
+
+  /* Quick match hero & stone radar */
+  .qm-hero { text-align: center; padding: 8px 6px 14px; }
+  .qm-hero h4 { font-size: 16px; color: var(--gold-bright); margin-bottom: 5px; }
+  .qm-hero p { font-size: 12.5px; color: var(--text-muted); line-height: 1.5; }
+  .qm-start-wrap { display: flex; justify-content: center; margin-top: 14px; }
+  .qm-searching-box { text-align: center; padding: 18px var(--space-3) 10px; }
+  .stone-radar { position: relative; width: 64px; height: 64px; margin: 0 auto 14px; display: grid; place-items: center; }
+  .stone-radar::before, .stone-radar::after {
+    content: ''; position: absolute; inset: 0; border-radius: 50%;
+    border: 1.5px solid var(--gold); animation: radarRing 1.8s ease-out infinite;
+  }
+  .stone-radar::after { animation-delay: 0.9s; }
+  .stone-radar-core {
+    width: 26px; height: 26px; border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #4b5059, #101215 72%);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.8);
+  }
+  .qm-timer-text {
+    font-size: 14px; font-weight: 700; color: var(--gold-bright);
+    margin-bottom: var(--space-3); font-variant-numeric: var(--font-numeric);
+  }
+
+  /* Waiting room */
+  .waiting-room-box { text-align: center; padding: var(--space-3) 8px 6px; }
+  .waiting-room-label { font-size: 12px; color: var(--text-muted); margin-bottom: 6px; }
+  .room-code-big {
+    font-size: 32px; font-weight: 800; letter-spacing: 0.2em; color: var(--gold-bright);
+    background: rgba(220, 166, 88, 0.12); border: 1px dashed var(--gold);
+    border-radius: var(--radius-md); padding: var(--space-3) var(--space-5);
+    display: inline-block; margin: 4px 0 var(--space-3); font-family: var(--font-mono);
+  }
+  .waiting-room-actions { display: flex; justify-content: center; gap: var(--space-2); flex-wrap: wrap; margin-bottom: 14px; }
+  .waiting-room-meta { font-size: 12.5px; color: var(--text-muted); margin-bottom: var(--space-3); }
+  .waiting-pulse-msg {
+    font-size: 13px; font-weight: 600; color: #8ce5c2;
+    margin-bottom: 14px; animation: pulseUrgent 0.9s infinite alternate;
+  }
+
+  /* Join by code & open rooms list */
+  .join-code-row { display: flex; gap: var(--space-2); margin-bottom: var(--space-4); }
+  .join-code-row .text-input { flex: 1; text-transform: uppercase; letter-spacing: 0.12em; font-weight: 700; }
+  .open-rooms-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--space-2); }
+  .open-rooms-header .form-label { margin-bottom: 0; }
+  .open-rooms-list { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 7px; }
+  .room-filter-bar { margin: var(--space-2) 0 10px; }
+
+  .room-item-card {
+    display: flex; justify-content: space-between; align-items: center; gap: var(--space-3);
+    background: rgba(255, 248, 235, 0.05); border: 1px solid var(--panel-border-subtle);
+    border-radius: var(--radius-sm); padding: 10px 13px;
+    transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease;
+  }
+  .room-item-card:hover { border-color: rgba(220, 166, 88, 0.5); background: rgba(220, 166, 88, 0.09); }
+  .room-item-card.live-room { border-color: rgba(235, 118, 86, 0.35); background: rgba(34, 22, 18, 0.74); }
+  .room-item-info { min-width: 0; flex: 1; }
+  .room-item-title {
+    font-size: 13.5px; font-weight: 700; color: var(--text-main); margin-bottom: 3px;
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }
+  .room-item-sub { font-size: 11.5px; color: var(--text-muted); }
+  .room-item-actions {
+    display: flex; gap: 6px; flex-wrap: wrap;
+    align-items: center; justify-content: flex-end; flex-shrink: 0;
+  }
+
+  /* Proper base .room-badge class + semantic modifiers */
+  .room-badge {
+    display: inline-flex; align-items: center; gap: 3px;
+    padding: 2px 7px; border-radius: var(--radius-pill);
+    font-size: 10.5px; font-weight: 700; line-height: 1.3;
+    border: 1px solid transparent; white-space: nowrap;
+  }
+  .room-badge.baduk { background: var(--gold-soft); color: var(--gold-bright); border-color: rgba(220, 166, 88, 0.35); }
+  .room-badge.omok { background: rgba(114, 214, 152, 0.16); color: #9bf0ba; border-color: rgba(114, 214, 152, 0.4); }
+  .room-badge.public { background: var(--sky-soft); color: var(--sky-bright); border-color: rgba(88, 175, 240, 0.34); }
+  .room-badge.private { background: rgba(230, 166, 76, 0.18); color: #f6ca78; border-color: rgba(230, 166, 76, 0.38); }
+  .room-badge.waiting { background: rgba(102, 212, 138, 0.16); color: #83eba6; border-color: rgba(102, 212, 138, 0.32); }
+  .room-badge.live { background: rgba(235, 86, 86, 0.2); color: #ff9898; border-color: rgba(235, 86, 86, 0.42); }
+  .empty-rooms-msg {
+    text-align: center; font-size: 12.5px; color: var(--text-dim);
+    padding: 26px var(--space-3); border: 1px dashed var(--panel-border-subtle); border-radius: var(--radius-sm);
+  }
+
+  /* Private room password modal */
+  .pw-modal-desc { font-size: 13px; color: var(--text-main); margin: 0 0 var(--space-3); line-height: 1.5; }
+  .pw-modal-error {
+    margin-top: var(--space-2); padding: 6px 10px; border-radius: var(--radius-sm);
+    background: var(--vermilion-soft); border: 1px solid rgba(220, 72, 72, 0.42); color: #ffb2b2; font-size: 12px;
+  }
+  .pw-modal-actions { display: flex; gap: var(--space-2); }
+
+  /* Player column chat bubbles */
+  .player-col-wrap { display: flex; flex-direction: column; gap: 7px; max-width: 260px; }
+  .chat-bubble {
+    pointer-events: none; background: rgba(30, 23, 16, 0.95);
+    border: 1px solid var(--gold); color: #fff6e8; font-size: 12.5px; font-weight: 600;
+    padding: 8px var(--space-3); border-radius: var(--radius-md);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55); word-break: keep-all;
+  }
+
+  /* Single consolidated role-isolated chat popover */
+  .chat-popover {
+    pointer-events: auto; background: var(--panel-bg-strong);
+    border: 1px solid var(--panel-border); backdrop-filter: var(--blur-strong);
+    border-radius: var(--radius-lg); padding: var(--space-3) 14px;
+    box-shadow: var(--shadow-lg); width: min(390px, calc(100vw - 24px));
+    display: flex; flex-direction: column; gap: var(--space-2); z-index: calc(var(--z-floating) + 1);
+  }
+  .chat-popover-header {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--space-2);
+    padding-bottom: 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  }
+  .chat-role-banner { font-size: 11px; font-weight: 600; color: var(--gold-bright); }
+  .chat-role-banner.spectator-banner { color: var(--sky-bright); }
+  .chat-messages-list {
+    max-height: 185px; min-height: 92px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 6px; padding: 6px var(--space-2);
+    border-radius: var(--radius-md); background: var(--panel-bg-inset);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .chat-empty-hint { margin: auto; font-size: 12px; color: var(--text-dim); text-align: center; }
+  .chat-msg-item {
+    align-self: flex-start; max-width: 88%; padding: 5px 9px;
+    border-radius: var(--radius-md); background: rgba(255, 255, 255, 0.09);
+    font-size: 12px; line-height: 1.4;
+  }
+  .chat-msg-item.self {
+    align-self: flex-end; background: rgba(212, 166, 76, 0.24);
+    border: 1px solid rgba(230, 184, 92, 0.32);
+  }
+  .chat-msg-sender { font-size: 10px; color: var(--text-muted); margin-bottom: 1px; }
+  .chat-sender-tag { color: var(--gold-bright); font-weight: 700; }
+  .chat-msg-text { color: #f7efe2; word-break: break-word; }
+  .quick-emotes-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+  .emote-chip {
+    appearance: none; border: 1px solid var(--panel-border-subtle);
+    background: rgba(255, 246, 230, 0.06); color: var(--text-main);
+    font-family: inherit; font-size: 12px; padding: 5px 10px;
+    border-radius: var(--radius-pill); cursor: pointer;
+    transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease, color var(--dur-fast) ease;
+  }
+  .emote-chip:hover { border-color: var(--gold); background: var(--gold-soft); color: #fff; }
+  .chat-input-row { display: flex; gap: 7px; }
+  .chat-unread-badge {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 18px; height: 18px; padding: 0 5px; margin-left: 4px;
+    border-radius: var(--radius-pill); background: #e54d4d; color: #fff;
+    font-size: 11px; font-weight: 700; font-variant-numeric: var(--font-numeric);
+  }
+
+  /* Spectator read-only scoring state */
+  .spectator-mode #btn-confirm-score, .spectator-mode #btn-resume-play { opacity: 0.45; pointer-events: none; }
+
+  @keyframes radarRing {
+    0% { transform: scale(0.45); opacity: 0.95; }
+    100% { transform: scale(1.35); opacity: 0; }
+  }
+}

@@ -4,180 +4,98 @@ import { webcrypto } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BLACK, WHITE } from '../../rules/types';
 import { GameClock, UrgentCountdownState } from '../../rules/clock';
-import { ProfileManager, sanitizeNickname } from '../../profile/ProfileManager';
 import { SettingsManager, resolveEffectiveUiLayout } from '../../settings/SettingsManager';
 import { BowlPhysicsParticle, StonePhysicsWorld } from '../../scene/StonePhysicsWorld';
 import { TUTORIAL_LESSONS } from '../../tutorial/TutorialCurriculum';
 import { TutorialController } from '../../tutorial/TutorialController';
-import { mqttTopicMatches } from '../MultiBrokerTransport';
 import { OnlineMatchCallbacks, OnlineMatchManager } from '../OnlineMatchManager';
 import {
   canonicalizePayload,
-  decryptIpWithPrivateJwk,
   encryptIpForAdmin,
   hashIpAddress,
-  signPayloadWithPrivateJwk,
   verifyAdminSignature,
-} from '../adminSecurity';
+} from '../crypto/adminVerifier';
+import { decryptIpWithPrivateJwk, signPayloadWithPrivateJwk } from '../crypto/adminSigner';
 import {
   AdminBanEntry,
   AdminInterceptedChatMessage,
   AdminStealthWelcomePayload,
   LiveConnectedUserRecord,
+  OnlineAdminPort,
   OnlineEnvelope,
-  OnlineTransport,
-  OnlineTransportStatus,
   PresenceStats,
   RoomSummary,
   SyncSnapshotPayload,
 } from '../types';
+import {
+  InMemoryBrokerHub,
+  MockTransport,
+  makeBaseCallbacks,
+  makeFakeProfile,
+  makeMemoryStorage,
+} from './mockBroker';
 
-class InMemoryBrokerHub {
-  public clients = new Set<MockTransport>();
-  public retained = new Map<string, unknown>();
-
-  public broadcast(sender: MockTransport, topic: string, data: unknown, retain: boolean): void {
-    if (retain) {
-      if (data === null) this.retained.delete(topic);
-      else this.retained.set(topic, data);
-    }
-    for (const c of this.clients) {
-      if (c === sender) continue;
-      c.deliverIfSubscribed(topic, data);
-    }
-  }
+interface LocalAdminKeys {
+  signPrivateJwk: JsonWebKey;
+  decryptPrivateJwk: JsonWebKey;
 }
 
-class MockTransport implements OnlineTransport {
-  private hub: InMemoryBrokerHub;
-  private connected = false;
-  private subs = new Set<string>();
-  private msgHandlers = new Set<(topic: string, data: unknown) => void>();
-  private statusHandlers = new Set<(s: OnlineTransportStatus, l: string) => void>();
-
-  constructor(hub: InMemoryBrokerHub) {
-    this.hub = hub;
-    this.hub.clients.add(this);
-  }
-
-  public async connect(): Promise<void> {
-    this.connected = true;
-    for (const h of this.statusHandlers) h('connected', 'MockHub');
-  }
-
-  public disconnect(): void {
-    this.connected = false;
-    this.subs.clear();
-  }
-
-  public isConnected(): boolean {
-    return this.connected;
-  }
-
-  public getBrokerLabel(): string {
-    return 'MockHub';
-  }
-
-  public async subscribe(topic: string): Promise<void> {
-    this.subs.add(topic);
-    for (const [retTopic, retVal] of this.hub.retained.entries()) {
-      if (mqttTopicMatches(topic, retTopic)) {
-        for (const fn of this.msgHandlers) fn(retTopic, retVal);
-      }
-    }
-  }
-
-  public async unsubscribe(topic: string): Promise<void> {
-    this.subs.delete(topic);
-  }
-
-  public publish(topic: string, data: unknown, options?: { retain?: boolean }): void {
-    const clone = data === null ? null : JSON.parse(JSON.stringify(data));
-    this.hub.broadcast(this, topic, clone, Boolean(options?.retain));
-  }
-
-  public deliverIfSubscribed(topic: string, data: unknown): void {
-    for (const pattern of this.subs) {
-      if (mqttTopicMatches(pattern, topic)) {
-        for (const fn of this.msgHandlers) fn(topic, data);
-        break;
-      }
-    }
-  }
-
-  public onMessage(handler: (topic: string, data: unknown) => void): () => void {
-    this.msgHandlers.add(handler);
-    return () => this.msgHandlers.delete(handler);
-  }
-
-  public onStatusChange(
-    handler: (status: OnlineTransportStatus, brokerLabel: string) => void
-  ): () => void {
-    this.statusHandlers.add(handler);
-    return () => this.statusHandlers.delete(handler);
-  }
+interface AdminClientLike extends OnlineAdminPort {
+  bindManager(manager: OnlineMatchManager): void;
+  decryptIp(encryptedB64: string): Promise<string>;
 }
 
-function makeFakeProfile(clientId: string, accountId: string, nickname: string): ProfileManager {
-  let currentNick = nickname;
-  return {
-    getProfile: () => ({ clientId, accountId, nickname: currentNick }),
-    getClientId: () => clientId,
-    getAccountId: () => accountId,
-    getNickname: () => currentNick,
-    setNickname: (n: string) => {
-      currentNick = sanitizeNickname(n) || currentNick;
-      return currentNick;
-    },
-    onChange: () => () => {},
-  } as unknown as ProfileManager;
+interface AdminClientCtor {
+  new (opts: {
+    profile: ReturnType<typeof makeFakeProfile>;
+    transport: MockTransport;
+    callbacks: OnlineMatchCallbacks;
+    crypto: {
+      signPayload: (canonicalJson: string) => Promise<string>;
+      decryptIp?: (encryptedB64: string) => Promise<string>;
+    };
+  }): AdminClientLike;
 }
 
-function makeCallbacks(overrides: Partial<OnlineMatchCallbacks> = {}): OnlineMatchCallbacks {
-  return {
-    onStatusChange: () => {},
-    onPhaseChange: () => {},
-    onOpenRoomsUpdated: () => {},
-    onWaitingRoomReady: () => {},
-    onMatchStart: () => {},
-    onRemoteMove: () => {},
-    onRemotePass: () => {},
-    onRemoteDeadToggle: () => {},
-    onScoreAgreementChanged: () => {},
-    onScoreBothAgreed: () => {},
-    onRemoteScoreResume: () => {},
-    onRemoteResign: () => {},
-    onRemoteTimeout: () => {},
-    onUndoRequested: () => {},
-    onUndoResolved: () => {},
-    onRematchRequested: () => {},
-    onRematchDeclined: () => {},
-    onRemoteChat: () => {},
-    onOpponentLeft: () => {},
-    onLatencyUpdated: () => {},
-    onSyncRequested: () => null,
-    onSyncSnapshotReceived: () => {},
-    onError: () => {},
-    ...overrides,
-  };
+function loadLocalAdminKeys(): LocalAdminKeys | null {
+  const keysFile = path.resolve(process.cwd(), 'electron/admin-keys.local.json');
+  const clientFile = path.resolve(process.cwd(), 'src/admin/services/AdminOnlineClient.ts');
+  if (!fs.existsSync(keysFile) || !fs.existsSync(clientFile)) return null;
+  return JSON.parse(fs.readFileSync(keysFile, 'utf8')) as LocalAdminKeys;
 }
 
-function makeMemoryStorage(): Storage {
-  const map = new Map<string, string>();
-  return {
-    get length() {
-      return map.size;
+async function createAdminHarness(
+  hub: InMemoryBrokerHub,
+  clientId: string,
+  accountId: string,
+  nickname: string,
+  keys: LocalAdminKeys,
+  callbackOverrides: Partial<OnlineMatchCallbacks> = {}
+) {
+  const modPath = ['..', '..', 'admin', 'services', 'AdminOnlineClient'].join('/');
+  const mod = (await import(/* @vite-ignore */ modPath)) as { AdminOnlineClient: AdminClientCtor };
+  const signFn = (canonicalJson: string) =>
+    signPayloadWithPrivateJwk(JSON.parse(canonicalJson), keys.signPrivateJwk);
+  const profile = makeFakeProfile(clientId, nickname, accountId);
+  const transport = new MockTransport(hub);
+  const callbacks = makeBaseCallbacks(callbackOverrides);
+  const adminClient = new mod.AdminOnlineClient({
+    profile,
+    transport,
+    callbacks,
+    crypto: {
+      signPayload: signFn,
+      decryptIp: keys.decryptPrivateJwk
+        ? (b64) => decryptIpWithPrivateJwk(b64, keys.decryptPrivateJwk)
+        : undefined,
     },
-    clear: () => map.clear(),
-    getItem: (k: string) => map.get(k) ?? null,
-    key: (idx: number) => Array.from(map.keys())[idx] ?? null,
-    removeItem: (k: string) => {
-      map.delete(k);
-    },
-    setItem: (k: string, v: string) => {
-      map.set(k, v);
-    },
-  };
+  });
+  const admin = new OnlineMatchManager(profile, transport, callbacks, {
+    adminMode: true,
+    adminPort: adminClient,
+  });
+  adminClient.bindManager(admin);
+  return { admin, adminClient, signFn };
 }
 
 afterEach(() => {
@@ -381,15 +299,10 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
   });
 
   it('verifies ECDSA P-256 signatures from Node webcrypto.subtle + local keys and RSA-OAEP IP encryption', async () => {
-    const keysFile = path.resolve(process.cwd(), 'electron/admin-keys.local.json');
-    if (!fs.existsSync(keysFile)) return;
-    const keysJson = JSON.parse(fs.readFileSync(keysFile, 'utf8')) as {
-      signPrivateJwk: JsonWebKey;
-      decryptPrivateJwk: JsonWebKey;
-    };
+    const keysJson = loadLocalAdminKeys();
+    if (!keysJson) return;
 
     const payload = { action: 'admin_force_close', roomCode: 'ABCD12', reason: 'test', issuedAt: 123456789 };
-    // Sign via helper (simulating Node main-admin webcrypto.subtle)
     const canonical = canonicalizePayload(payload);
     const nodeSignKey = await webcrypto.subtle.importKey(
       'jwk',
@@ -409,7 +322,7 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     expect(await verifyAdminSignature({ ...payload, roomCode: 'HACKED' }, sigB64)).toBe(false);
     expect(await verifyAdminSignature(payload, 'invalid-base64-sig')).toBe(false);
 
-    // Also test browser sign helper + RSA-OAEP IP encrypt/decrypt roundtrip
+    // Test browser sign helper + RSA-OAEP IP encrypt/decrypt roundtrip
     const sig2 = await signPayloadWithPrivateJwk(payload, keysJson.signPrivateJwk);
     expect(await verifyAdminSignature(payload, sig2)).toBe(true);
 
@@ -420,18 +333,13 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
   });
 
   it('supports invisible Admin monitoring, IP/Account bans, passwordless zero-notice stealth dual chat monitor, and force close', async () => {
-    const keysFile = path.resolve(process.cwd(), 'electron/admin-keys.local.json');
-    if (!fs.existsSync(keysFile)) return;
-    const keysJson = JSON.parse(fs.readFileSync(keysFile, 'utf8')) as {
-      signPrivateJwk: JsonWebKey;
-      decryptPrivateJwk: JsonWebKey;
-    };
-    const signFn = (canonicalJson: string) => signPayloadWithPrivateJwk(JSON.parse(canonicalJson), keysJson.signPrivateJwk);
+    const keysJson = loadLocalAdminKeys();
+    if (!keysJson) return;
 
     const hub = new InMemoryBrokerHub();
 
     let latestPresenceForPlayer: PresenceStats = { onlineUsers: 0, inGameUsers: 0, spectatingUsers: 0 };
-    let hostBanned: AdminBanEntry | null = null;
+    let altBanned: AdminBanEntry | null = null;
     let guestBanned: AdminBanEntry | null = null;
     let hostForceClosedReason = '';
     let guestForceClosedReason = '';
@@ -442,9 +350,9 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     const adminChats: AdminInterceptedChatMessage[] = [];
 
     const host = new OnlineMatchManager(
-      makeFakeProfile('sd_host', 'acc_host_001', '방장기사'),
+      makeFakeProfile('sd_host', '방장기사', 'acc_host_001'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onWaitingRoomReady: (r) => {
           hostRoomCreated = r;
         },
@@ -459,9 +367,9 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     );
 
     const guest = new OnlineMatchManager(
-      makeFakeProfile('sd_guest', 'acc_guest_002', '도전자'),
+      makeFakeProfile('sd_guest', '도전자', 'acc_guest_002'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onSelfBanned: (ban) => {
           guestBanned = ban;
         },
@@ -473,9 +381,9 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     );
 
     const spectator = new OnlineMatchManager(
-      makeFakeProfile('sd_spec', 'acc_spec_003', '관전객'),
+      makeFakeProfile('sd_spec', '관전객', 'acc_spec_003'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onSpectatorCountUpdated: () => {
           specNotifiedJoin = true;
         },
@@ -483,10 +391,13 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
       { simulatedPublicIp: '198.51.100.99' }
     );
 
-    const admin = new OnlineMatchManager(
-      makeFakeProfile('sd_admin', 'acc_admin_root', '수담관리자'),
-      new MockTransport(hub),
-      makeCallbacks({
+    const { admin, adminClient, signFn } = await createAdminHarness(
+      hub,
+      'sd_admin',
+      'acc_admin_root',
+      '수담관리자',
+      keysJson,
+      {
         onLiveUsersChanged: (users) => {
           adminLiveUsers = users;
         },
@@ -496,11 +407,10 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
         onAdminMonitorChat: (m) => {
           adminChats.push(m);
         },
-      }),
-      { adminMode: true }
+      }
     );
 
-    await admin.adminInitializeMonitoring();
+    await adminClient.initializeMonitoring();
     await host.startPresenceTracking();
     await guest.startPresenceTracking();
     await spectator.startPresenceTracking();
@@ -511,9 +421,7 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     expect(adminLiveUsers.length).toBe(3);
     const guestRecord = adminLiveUsers.find((u) => u.accountId === 'acc_guest_002');
     expect(guestRecord?.encryptedIp).toBeTruthy();
-    expect(await decryptIpWithPrivateJwk(guestRecord!.encryptedIp!, keysJson.decryptPrivateJwk)).toBe(
-      '198.51.100.77'
-    );
+    expect(await adminClient.decryptIp(guestRecord!.encryptedIp!)).toBe('198.51.100.77');
 
     // Host opens a PRIVATE password-protected room
     await host.createRoom({
@@ -540,7 +448,7 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     // Reset flag to confirm Admin stealth join triggers ZERO spectator count update or notice
     specNotifiedJoin = false;
     const roomSummary = admin.getOpenRooms().find((r) => r.roomCode === roomCode) || hostRoomCreated!;
-    await admin.adminStealthJoinRoom(roomSummary, signFn);
+    await adminClient.stealthJoinRoom(roomSummary, signFn);
     await new Promise((r) => setTimeout(r, 40));
 
     expect(adminStealthWelcome).not.toBeNull();
@@ -559,7 +467,7 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     expect(adminChats.some((c) => c.channel === 'spectator' && c.text === '관전방 중계 잡담')).toBe(true);
 
     // Force close room -> host & guest receive onRoomForceClosed
-    await admin.adminForceCloseRoom(roomCode, '비정상 대국 강제 종료', signFn);
+    await adminClient.forceCloseRoom(roomCode, '비정상 대국 강제 종료', signFn);
     await new Promise((r) => setTimeout(r, 30));
     expect(hostForceClosedReason).toBe('비정상 대국 강제 종료');
     expect(guestForceClosedReason).toBe('비정상 대국 강제 종료');
@@ -576,18 +484,18 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
       createdAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
     };
-    await admin.adminPublishBanRegistry([ipBan], signFn);
+    await adminClient.publishBanRegistry([ipBan], signFn);
     await new Promise((r) => setTimeout(r, 30));
     const receivedGuestBan = guestBanned as AdminBanEntry | null;
     expect(receivedGuestBan?.banId).toBe('ban-ip-1');
 
     // Alt account sharing banned IP cannot join or create rooms!
     const altSameIp = new OnlineMatchManager(
-      makeFakeProfile('sd_alt', 'acc_alt_999', '부캐유저'),
+      makeFakeProfile('sd_alt', '부캐유저', 'acc_alt_999'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onSelfBanned: (b) => {
-          hostBanned = b;
+          altBanned = b;
         },
       }),
       { simulatedPublicIp: '198.51.100.77' }
@@ -606,12 +514,14 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
         hostColorPref: 'black',
       })
     ).rejects.toThrow();
+    expect((altBanned as AdminBanEntry | null)?.banId).toBe('ban-ip-1');
 
-    // Unban lifts restriction cleanly
-    await admin.adminPublishBanRegistry([], signFn);
+    // Account ban check + unban lifts restriction cleanly
+    await adminClient.publishBanRegistry([], signFn);
     await new Promise((r) => setTimeout(r, 25));
     expect(admin.getBanRegistry().length).toBe(0);
-    void hostBanned;
+    expect(guest.getActiveBanForSelf()).toBeNull();
+    expect(altSameIp.getActiveBanForSelf()).toBeNull();
 
     host.stopPresenceTracking();
     guest.stopPresenceTracking();
@@ -621,16 +531,16 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     await spectator.cancelMatchmakingOrRoom();
     await admin.cancelMatchmakingOrRoom();
     await altSameIp.cancelMatchmakingOrRoom();
+    host.dispose();
+    guest.dispose();
+    spectator.dispose();
+    admin.dispose();
+    altSameIp.dispose();
   });
 
   it('supports instant stealth join into waiting rooms and legacy/unresponsive in_game private rooms with sync_request fallback', async () => {
-    const keysFile = path.resolve(process.cwd(), 'electron/admin-keys.local.json');
-    if (!fs.existsSync(keysFile)) return;
-    const keysJson = JSON.parse(fs.readFileSync(keysFile, 'utf8')) as {
-      signPrivateJwk: JsonWebKey;
-    };
-    const signFn = (canonicalJson: string) =>
-      signPayloadWithPrivateJwk(JSON.parse(canonicalJson), keysJson.signPrivateJwk);
+    const keysJson = loadLocalAdminKeys();
+    if (!keysJson) return;
 
     const hub = new InMemoryBrokerHub();
     let waitingSpecNotified = false;
@@ -641,9 +551,9 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     const adminChats: AdminInterceptedChatMessage[] = [];
 
     const host = new OnlineMatchManager(
-      makeFakeProfile('sd_wait_host', 'acc_wait_host', '대기방장'),
+      makeFakeProfile('sd_wait_host', '대기방장', 'acc_wait_host'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onWaitingRoomReady: (r) => {
           hostWaitingRoom = r;
         },
@@ -654,10 +564,13 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
       { simulatedPublicIp: '203.0.113.10' }
     );
 
-    const admin = new OnlineMatchManager(
-      makeFakeProfile('sd_admin_stealth', 'acc_admin_root', '수담관리자'),
-      new MockTransport(hub),
-      makeCallbacks({
+    const { admin, adminClient, signFn } = await createAdminHarness(
+      hub,
+      'sd_admin_stealth',
+      'acc_admin_root',
+      '수담관리자',
+      keysJson,
+      {
         onAdminStealthJoined: (w) => {
           adminStealthWelcome = w;
         },
@@ -671,11 +584,10 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
         onAdminMonitorChat: (m) => {
           adminChats.push(m);
         },
-      }),
-      { adminMode: true }
+      }
     );
 
-    await admin.adminInitializeMonitoring();
+    await adminClient.initializeMonitoring();
     await host.createRoom({
       title: '비밀 대기방',
       isPublic: false,
@@ -693,7 +605,7 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     expect(hostWaitingRoom).not.toBeNull();
 
     // Waiting private room: instant 0ms transition to board + stealth HUD without waiting for guest
-    await admin.adminStealthJoinRoom(hostWaitingRoom!, signFn);
+    await adminClient.stealthJoinRoom(hostWaitingRoom!, signFn);
     await new Promise((r) => setTimeout(r, 30));
     expect(adminSpectateStarts).toBe(1);
     expect((adminStealthWelcome as AdminStealthWelcomePayload | null)?.roomStatus).toBe('waiting');
@@ -766,7 +678,7 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
 
     await new Promise((r) => setTimeout(r, 30));
     // Stealth join using raw room code string (instant onSpectateStart, then 900ms sync_request fallback)
-    await admin.adminStealthJoinRoom('LEGACY9', signFn);
+    await adminClient.stealthJoinRoom('LEGACY9', signFn);
     expect(adminSpectateStarts).toBe(2);
     expect((adminStealthWelcome as AdminStealthWelcomePayload | null)?.roomCode).toBe('LEGACY9');
 
@@ -806,16 +718,13 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     legacyTransport.disconnect();
     await host.cancelMatchmakingOrRoom();
     await admin.cancelMatchmakingOrRoom();
+    host.dispose();
+    admin.dispose();
   });
 
   it('permanently closes zombie rooms via signed closed_rooms registry, blocks re-publishing across fresh clients, and supports reopen', async () => {
-    const keysFile = path.resolve(process.cwd(), 'electron/admin-keys.local.json');
-    if (!fs.existsSync(keysFile)) return;
-    const keysJson = JSON.parse(fs.readFileSync(keysFile, 'utf8')) as {
-      signPrivateJwk: JsonWebKey;
-    };
-    const signFn = (canonicalJson: string) =>
-      signPayloadWithPrivateJwk(JSON.parse(canonicalJson), keysJson.signPrivateJwk);
+    const keysJson = loadLocalAdminKeys();
+    if (!keysJson) return;
 
     const hub = new InMemoryBrokerHub();
     const zombieTransport = new MockTransport(hub);
@@ -848,19 +757,20 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     zombieTransport.publish('sudam-3d-baduk-v1/lobby/rooms/ZOMB99', zombieRoom, { retain: true });
 
     const viewer = new OnlineMatchManager(
-      makeFakeProfile('sd_viewer', 'acc_viewer', '대기유저'),
+      makeFakeProfile('sd_viewer', '대기유저', 'acc_viewer'),
       new MockTransport(hub),
-      makeCallbacks(),
+      makeBaseCallbacks(),
       { simulatedPublicIp: '203.0.113.20' }
     );
-    const admin = new OnlineMatchManager(
-      makeFakeProfile('sd_admin_kill', 'acc_admin_root', '수담관리자'),
-      new MockTransport(hub),
-      makeCallbacks(),
-      { adminMode: true }
+    const { admin, adminClient, signFn } = await createAdminHarness(
+      hub,
+      'sd_admin_kill',
+      'acc_admin_root',
+      '수담관리자',
+      keysJson
     );
 
-    await admin.adminInitializeMonitoring();
+    await adminClient.initializeMonitoring();
     await viewer.startPresenceTracking();
     await viewer.startWatchingLobby();
     await new Promise((r) => setTimeout(r, 30));
@@ -869,7 +779,7 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     expect(admin.getOpenRooms().some((r) => r.roomCode === 'ZOMB99')).toBe(true);
 
     // Admin force closes ZOMB99 -> retained listing purged & signed closed_rooms updated
-    await admin.adminForceCloseRoom('ZOMB99', '좀비 방 영구 정리', signFn);
+    await adminClient.forceCloseRoom('ZOMB99', '좀비 방 영구 정리', signFn);
     await new Promise((r) => setTimeout(r, 30));
 
     expect(hub.retained.has('sudam-3d-baduk-v1/lobby/rooms/ZOMB99')).toBe(false);
@@ -877,7 +787,7 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     expect(admin.getOpenRooms().some((r) => r.roomCode === 'ZOMB99')).toBe(false);
     expect(admin.getClosedRooms().some((c) => c.roomCode === 'ZOMB99')).toBe(true);
 
-    // Pre-v4 zombie heartbeat re-publishes retained ZOMB99 -> blocked for viewer, admin, and brand-new clients!
+    // Zombie heartbeat re-publishes retained ZOMB99 -> blocked for viewer, admin, and brand-new clients!
     zombieTransport.publish(
       'sudam-3d-baduk-v1/lobby/rooms/ZOMB99',
       { ...zombieRoom, updatedAt: Date.now() },
@@ -888,9 +798,9 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     expect(admin.getOpenRooms().some((r) => r.roomCode === 'ZOMB99')).toBe(false);
 
     const freshClient = new OnlineMatchManager(
-      makeFakeProfile('sd_fresh', 'acc_fresh', '신규유저'),
+      makeFakeProfile('sd_fresh', '신규유저', 'acc_fresh'),
       new MockTransport(hub),
-      makeCallbacks(),
+      makeBaseCallbacks(),
       { simulatedPublicIp: '203.0.113.30' }
     );
     await freshClient.startPresenceTracking();
@@ -899,7 +809,7 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     expect(freshClient.getOpenRooms().some((r) => r.roomCode === 'ZOMB99')).toBe(false);
 
     // Admin reopens ZOMB99 -> fresh publish becomes visible again
-    await admin.adminReopenClosedRoom('ZOMB99', signFn);
+    await adminClient.reopenClosedRoom('ZOMB99', signFn);
     await new Promise((r) => setTimeout(r, 30));
     expect(admin.getClosedRooms().some((c) => c.roomCode === 'ZOMB99')).toBe(false);
 
@@ -919,15 +829,18 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     await viewer.cancelMatchmakingOrRoom();
     await freshClient.cancelMatchmakingOrRoom();
     await admin.cancelMatchmakingOrRoom();
+    viewer.dispose();
+    freshClient.dispose();
+    admin.dispose();
   });
 
   it('clears host retained room listing immediately when opponent sends leave', async () => {
     const hub = new InMemoryBrokerHub();
     let createdRoom: RoomSummary | null = null;
     const host = new OnlineMatchManager(
-      makeFakeProfile('sd_h_leave', 'acc_h_leave', '방장A'),
+      makeFakeProfile('sd_h_leave', '방장A', 'acc_h_leave'),
       new MockTransport(hub),
-      makeCallbacks({
+      makeBaseCallbacks({
         onWaitingRoomReady: (r) => {
           createdRoom = r;
         },
@@ -935,9 +848,9 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
       { simulatedPublicIp: '203.0.113.40' }
     );
     const guest = new OnlineMatchManager(
-      makeFakeProfile('sd_g_leave', 'acc_g_leave', '상대B'),
+      makeFakeProfile('sd_g_leave', '상대B', 'acc_g_leave'),
       new MockTransport(hub),
-      makeCallbacks(),
+      makeBaseCallbacks(),
       { simulatedPublicIp: '203.0.113.41' }
     );
 
@@ -964,5 +877,7 @@ describe('v4 Features: Settings, Clock 10s Alert, Directional Physics, Tutorial,
     expect(hub.retained.has(`sudam-3d-baduk-v1/lobby/rooms/${code}`)).toBe(false);
 
     await host.cancelMatchmakingOrRoom();
+    host.dispose();
+    guest.dispose();
   });
 });

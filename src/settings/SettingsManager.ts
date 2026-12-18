@@ -31,17 +31,10 @@ export interface UserSettings {
   soundMuted: boolean;
 }
 
-export function getDefaultVisualQuality(): VisualQuality {
-  return isMobileOrTouchViewport() ? 'high' : 'ultra';
-}
-
-export function getDefaultBoardGrain(): BoardGrainIntensity {
-  return isMobileOrTouchViewport() ? 'soft' : 'classic';
-}
-
-export function getDefaultGridLineContrast(): GridLineContrast {
-  return isMobileOrTouchViewport() ? 'high' : 'normal';
-}
+export type SettingsListener = (
+  settings: UserSettings,
+  changedKeys: ReadonlyArray<keyof UserSettings>
+) => void;
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
   stoneMotionStyle: 'realistic',
@@ -68,6 +61,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
 
 const STORAGE_KEY = 'sudam_user_settings_v1';
 
+const SETTINGS_KEYS = Object.keys(DEFAULT_USER_SETTINGS) as ReadonlyArray<keyof UserSettings>;
 const VALID_MOTIONS = new Set<StoneMotionStyle>(['realistic', 'classic_bowl', 'instant']);
 const VALID_INPUTS = new Set<PlacementInputMode>(['auto', 'instant', 'confirm', 'double_tap']);
 const VALID_PHYSICS = new Set<PhysicsIntensity>(['realistic', 'subtle', 'minimal']);
@@ -77,14 +71,51 @@ const VALID_GRAINS = new Set<BoardGrainIntensity>(['classic', 'soft', 'plain']);
 const VALID_LINE_CONTRASTS = new Set<GridLineContrast>(['normal', 'bold', 'high']);
 const VALID_UI_LAYOUTS = new Set<UILayoutMode>(['auto', 'desktop', 'mobile']);
 
+type ViewportHost = {
+  window?: {
+    localStorage?: Storage;
+    innerWidth?: number;
+    matchMedia?: (query: string) => { matches: boolean };
+  };
+  navigator?: { maxTouchPoints?: number };
+  localStorage?: Storage;
+  innerWidth?: number;
+  matchMedia?: (query: string) => { matches: boolean };
+};
+
+function getSafeLocalStorage(): Storage | null {
+  try {
+    const host = globalThis as unknown as ViewportHost;
+    return host.window?.localStorage ?? host.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function isMobileOrTouchViewport(): boolean {
-  if (typeof window === 'undefined') return false;
-  const smallViewport = window.innerWidth <= 820;
+  const host = globalThis as unknown as ViewportHost;
+  const win = host.window;
+  if (!win && typeof host.innerWidth !== 'number') return false;
+  const width = win?.innerWidth ?? host.innerWidth ?? Number.POSITIVE_INFINITY;
+  const smallViewport = width <= 820;
+  const matchMedia = win?.matchMedia ?? host.matchMedia;
   const coarsePointer =
-    typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
-  const touchCapable =
-    typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0 && window.innerWidth <= 1024;
+    typeof matchMedia === 'function' && Boolean(matchMedia('(pointer: coarse)')?.matches);
+  const maxTouchPoints = host.navigator?.maxTouchPoints ?? 0;
+  const touchCapable = maxTouchPoints > 0 && width <= 1024;
   return smallViewport || coarsePointer || touchCapable;
+}
+
+export function getDefaultVisualQuality(): VisualQuality {
+  return isMobileOrTouchViewport() ? 'high' : 'ultra';
+}
+
+export function getDefaultBoardGrain(): BoardGrainIntensity {
+  return isMobileOrTouchViewport() ? 'soft' : 'classic';
+}
+
+export function getDefaultGridLineContrast(): GridLineContrast {
+  return isMobileOrTouchViewport() ? 'high' : 'normal';
 }
 
 export function resolveEffectiveInputMode(mode: PlacementInputMode): EffectiveInputMode {
@@ -110,8 +141,12 @@ function createPlatformDefaults(): UserSettings {
   };
 }
 
+function clampBrightness(value: number): number {
+  return Math.max(0.5, Math.min(1.5, Math.round(value * 100) / 100));
+}
+
 function sanitizeSettings(raw: Partial<UserSettings> | null | undefined): UserSettings {
-  const base: UserSettings = createPlatformDefaults();
+  const base = createPlatformDefaults();
   if (!raw || typeof raw !== 'object') return base;
 
   if (raw.stoneMotionStyle && VALID_MOTIONS.has(raw.stoneMotionStyle)) {
@@ -124,9 +159,7 @@ function sanitizeSettings(raw: Partial<UserSettings> | null | undefined): UserSe
   if (typeof raw.lockVerticalRotation === 'boolean') {
     base.lockVerticalRotation = raw.lockVerticalRotation;
   }
-  if (raw.inputMode && VALID_INPUTS.has(raw.inputMode)) {
-    base.inputMode = raw.inputMode;
-  }
+  if (raw.inputMode && VALID_INPUTS.has(raw.inputMode)) base.inputMode = raw.inputMode;
   if (typeof raw.touchLoupeEnabled === 'boolean') base.touchLoupeEnabled = raw.touchLoupeEnabled;
   if (raw.physicsIntensity && VALID_PHYSICS.has(raw.physicsIntensity)) {
     base.physicsIntensity = raw.physicsIntensity;
@@ -135,7 +168,7 @@ function sanitizeSettings(raw: Partial<UserSettings> | null | undefined): UserSe
     base.lightingTheme = raw.lightingTheme;
   }
   if (typeof raw.lightingBrightness === 'number' && Number.isFinite(raw.lightingBrightness)) {
-    base.lightingBrightness = Math.max(0.5, Math.min(1.5, Math.round(raw.lightingBrightness * 100) / 100));
+    base.lightingBrightness = clampBrightness(raw.lightingBrightness);
   }
   if (raw.visualQuality && VALID_QUALITIES.has(raw.visualQuality)) {
     base.visualQuality = raw.visualQuality;
@@ -150,7 +183,9 @@ function sanitizeSettings(raw: Partial<UserSettings> | null | undefined): UserSe
     base.uiLayoutMode = raw.uiLayoutMode;
   }
   if (typeof raw.bloomEnabled === 'boolean') base.bloomEnabled = raw.bloomEnabled;
-  if (typeof raw.ornateFinishEnabled === 'boolean') base.ornateFinishEnabled = raw.ornateFinishEnabled;
+  if (typeof raw.ornateFinishEnabled === 'boolean') {
+    base.ornateFinishEnabled = raw.ornateFinishEnabled;
+  }
   if (typeof raw.showCoordinates === 'boolean') base.showCoordinates = raw.showCoordinates;
   if (typeof raw.showMoveNumbers === 'boolean') base.showMoveNumbers = raw.showMoveNumbers;
   if (typeof raw.showForbiddenPoints === 'boolean') {
@@ -164,9 +199,19 @@ function sanitizeSettings(raw: Partial<UserSettings> | null | undefined): UserSe
   return base;
 }
 
+function diffSettingsKeys(prev: UserSettings, next: UserSettings): Array<keyof UserSettings> {
+  const changed: Array<keyof UserSettings> = [];
+  for (const key of SETTINGS_KEYS) {
+    if (prev[key] !== next[key]) {
+      changed.push(key);
+    }
+  }
+  return changed;
+}
+
 export class SettingsManager {
   private settings: UserSettings;
-  private listeners = new Set<(settings: UserSettings) => void>();
+  private listeners = new Set<SettingsListener>();
 
   constructor() {
     this.settings = this.loadFromStorage();
@@ -174,10 +219,9 @@ export class SettingsManager {
 
   private loadFromStorage(): UserSettings {
     try {
-      if (typeof window === 'undefined' || !window.localStorage) {
-        return createPlatformDefaults();
-      }
-      const raw = window.localStorage.getItem(STORAGE_KEY);
+      const storage = getSafeLocalStorage();
+      if (!storage) return createPlatformDefaults();
+      const raw = storage.getItem(STORAGE_KEY);
       if (!raw) return createPlatformDefaults();
       const parsed = JSON.parse(raw) as Partial<UserSettings>;
       return sanitizeSettings(parsed);
@@ -188,8 +232,9 @@ export class SettingsManager {
 
   private saveToStorage(): void {
     try {
-      if (typeof window === 'undefined' || !window.localStorage) return;
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(this.settings));
+      const storage = getSafeLocalStorage();
+      if (!storage) return;
+      storage.setItem(STORAGE_KEY, JSON.stringify(this.settings));
     } catch {
       // Ignore storage quota or private browsing errors
     }
@@ -201,10 +246,19 @@ export class SettingsManager {
 
   public update(patch: Partial<UserSettings>): UserSettings {
     const next = sanitizeSettings({ ...this.settings, ...patch });
+    const changedKeys = diffSettingsKeys(this.settings, next);
+    if (changedKeys.length === 0) {
+      return this.settings;
+    }
+
     this.settings = next;
     this.saveToStorage();
     for (const listener of this.listeners) {
-      listener(next);
+      try {
+        listener(next, changedKeys);
+      } catch {
+        // Isolate subscriber errors
+      }
     }
     return next;
   }
@@ -213,7 +267,7 @@ export class SettingsManager {
     return this.update(createPlatformDefaults());
   }
 
-  public subscribe(listener: (settings: UserSettings) => void): () => void {
+  public subscribe(listener: SettingsListener): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);

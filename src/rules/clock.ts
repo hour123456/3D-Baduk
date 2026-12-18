@@ -1,9 +1,9 @@
-import { BLACK, WHITE, PlayerColor } from './types';
+import { BLACK, PlayerColor } from './types';
 
 export interface PlayerClockState {
-  mainTimeLeft: number; // seconds (float)
+  mainTimeLeft: number;
   byoyomiPeriodsLeft: number;
-  byoyomiTimeLeft: number; // seconds (float)
+  byoyomiTimeLeft: number;
   inByoyomi: boolean;
 }
 
@@ -28,6 +28,18 @@ export interface ClockCallbacks {
   onUrgentCountdown?: (state: UrgentCountdownState) => void;
 }
 
+export interface TimerHost {
+  now(): number;
+  setInterval(fn: () => void, ms: number): unknown;
+  clearInterval(id: unknown): void;
+}
+
+const DEFAULT_TIMER_HOST: TimerHost = {
+  now: () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()),
+  setInterval: (fn, ms) => globalThis.setInterval(fn, ms),
+  clearInterval: (id) => globalThis.clearInterval(id as ReturnType<typeof setInterval>),
+};
+
 export class GameClock {
   private unlimited = true;
   private byoyomiDuration = 30;
@@ -36,25 +48,26 @@ export class GameClock {
   public black: PlayerClockState;
   public white: PlayerClockState;
   private activeColor: PlayerColor | null = null;
-  private timerId: number | null = null;
+  private timerId: unknown = null;
   private lastTimestamp = 0;
   private lastAnnouncedSecond: { [K in PlayerColor]: number } = { 1: -1, 2: -1 };
   private lastUrgentSignature = '';
-  private callbacks: ClockCallbacks;
+  private readonly callbacks: ClockCallbacks;
+  private readonly host: TimerHost;
 
-  constructor(callbacks: ClockCallbacks) {
+  constructor(callbacks: ClockCallbacks, host: TimerHost = DEFAULT_TIMER_HOST) {
     this.callbacks = callbacks;
+    this.host = host;
     this.black = this.makeInitialState(0, 30, 3);
     this.white = this.makeInitialState(0, 30, 3);
   }
 
   private makeInitialState(mainSeconds: number, byoyomiSeconds: number, periods: number): PlayerClockState {
-    const inByoyomi = mainSeconds <= 0 && periods > 0;
     return {
       mainTimeLeft: Math.max(0, mainSeconds),
       byoyomiPeriodsLeft: periods,
       byoyomiTimeLeft: byoyomiSeconds,
-      inByoyomi,
+      inByoyomi: mainSeconds <= 0 && periods > 0,
     };
   }
 
@@ -66,6 +79,7 @@ export class GameClock {
     this.black = this.makeInitialState(mainSeconds, this.byoyomiDuration, this.initialPeriods);
     this.white = this.makeInitialState(mainSeconds, this.byoyomiDuration, this.initialPeriods);
     this.lastAnnouncedSecond = { 1: -1, 2: -1 };
+    this.lastUrgentSignature = '';
     this.emitTick();
   }
 
@@ -73,31 +87,47 @@ export class GameClock {
     return this.unlimited;
   }
 
+  private ensureInterval(): void {
+    if (this.timerId === null) {
+      this.timerId = this.host.setInterval(() => this.step(), 100);
+    }
+  }
+
+  private syncWarning(color: PlayerColor, st: PlayerClockState): void {
+    const sec = st.inByoyomi
+      ? Math.ceil(st.byoyomiTimeLeft)
+      : this.initialPeriods === 0
+        ? Math.ceil(st.mainTimeLeft)
+        : -1;
+    if (sec >= 1 && sec <= 10 && this.lastAnnouncedSecond[color] !== sec) {
+      this.lastAnnouncedSecond[color] = sec;
+      this.callbacks.onByoyomiWarning(color, sec);
+    }
+  }
+
   public startTurn(color: PlayerColor): void {
     if (this.unlimited) {
+      if (this.activeColor === color) return;
       this.activeColor = color;
       this.emitTick();
       return;
     }
+    // Idempotent guard: never grant free byoyomi reset on duplicate startTurn for the active turn
+    if (this.activeColor === color && this.timerId !== null) return;
 
-    // Reset current byoyomi period timer when turn switches or begins if in byoyomi
     const st = color === BLACK ? this.black : this.white;
-    if (st.inByoyomi) {
-      st.byoyomiTimeLeft = this.byoyomiDuration;
-    }
+    if (st.inByoyomi) st.byoyomiTimeLeft = this.byoyomiDuration;
     this.lastAnnouncedSecond[color] = -1;
     this.activeColor = color;
-    this.lastTimestamp = performance.now();
-
-    if (this.timerId === null) {
-      this.timerId = window.setInterval(() => this.step(), 100);
-    }
+    this.lastTimestamp = this.host.now();
+    this.ensureInterval();
+    this.syncWarning(color, st);
     this.emitTick();
   }
 
   public pause(): void {
     if (this.timerId !== null) {
-      window.clearInterval(this.timerId);
+      this.host.clearInterval(this.timerId);
       this.timerId = null;
     }
     this.activeColor = null;
@@ -109,30 +139,36 @@ export class GameClock {
   }
 
   public getSnapshot(): ClockSnapshot {
-    return {
-      black: { ...this.black },
-      white: { ...this.white },
-    };
+    return { black: { ...this.black }, white: { ...this.white } };
+  }
+
+  private resumeFromSnapshot(color: PlayerColor): void {
+    if (this.unlimited) {
+      this.activeColor = color;
+      this.emitTick();
+      return;
+    }
+    const st = color === BLACK ? this.black : this.white;
+    this.lastAnnouncedSecond[color] = -1;
+    this.activeColor = color;
+    this.lastTimestamp = this.host.now();
+    this.ensureInterval();
+    this.syncWarning(color, st);
+    this.emitTick();
   }
 
   public applySnapshot(snapshot: ClockSnapshot, nextActiveColor?: PlayerColor | null): void {
     this.black = { ...snapshot.black };
     this.white = { ...snapshot.white };
-    if (nextActiveColor !== undefined) {
-      if (nextActiveColor === null) {
-        this.pause();
-      } else {
-        this.startTurn(nextActiveColor);
-      }
-    } else {
-      this.emitTick();
-    }
+    if (nextActiveColor === undefined) this.emitTick();
+    else if (nextActiveColor === null) this.pause();
+    else this.resumeFromSnapshot(nextActiveColor); // Preserves mid-byoyomi remaining time
   }
 
   private step(): void {
     if (!this.activeColor || this.unlimited) return;
-    const now = performance.now();
-    const dt = Math.min(0.5, (now - this.lastTimestamp) / 1000);
+    const now = this.host.now();
+    const dt = Math.max(0, (now - this.lastTimestamp) / 1000);
     this.lastTimestamp = now;
 
     const color = this.activeColor;
@@ -140,46 +176,38 @@ export class GameClock {
 
     if (!st.inByoyomi) {
       st.mainTimeLeft -= dt;
-      if (this.initialPeriods === 0) {
-        const ceilMain = Math.ceil(st.mainTimeLeft);
-        if (ceilMain >= 1 && ceilMain <= 10 && this.lastAnnouncedSecond[color] !== ceilMain) {
-          this.lastAnnouncedSecond[color] = ceilMain;
-          this.callbacks.onByoyomiWarning(color, ceilMain);
-        }
-      }
       if (st.mainTimeLeft <= 0) {
         const overflow = -st.mainTimeLeft;
         st.mainTimeLeft = 0;
         if (st.byoyomiPeriodsLeft > 0) {
           st.inByoyomi = true;
-          st.byoyomiTimeLeft = Math.max(0.1, this.byoyomiDuration - overflow);
+          st.byoyomiTimeLeft = this.byoyomiDuration - overflow;
           this.lastAnnouncedSecond[color] = -1;
         } else {
           this.stop();
           this.callbacks.onTimeout(color);
           return;
         }
+      } else {
+        this.syncWarning(color, st);
       }
     } else {
       st.byoyomiTimeLeft -= dt;
-      const ceilSec = Math.ceil(st.byoyomiTimeLeft);
-      if (ceilSec >= 1 && ceilSec <= 10 && this.lastAnnouncedSecond[color] !== ceilSec) {
-        this.lastAnnouncedSecond[color] = ceilSec;
-        this.callbacks.onByoyomiWarning(color, ceilSec);
-      }
+    }
 
-      if (st.byoyomiTimeLeft <= 0) {
+    if (st.inByoyomi) {
+      while (st.byoyomiTimeLeft <= 0) {
         st.byoyomiPeriodsLeft -= 1;
         if (st.byoyomiPeriodsLeft <= 0) {
           st.byoyomiTimeLeft = 0;
           this.stop();
           this.callbacks.onTimeout(color);
           return;
-        } else {
-          st.byoyomiTimeLeft = this.byoyomiDuration;
-          this.lastAnnouncedSecond[color] = -1;
         }
+        st.byoyomiTimeLeft += this.byoyomiDuration;
+        this.lastAnnouncedSecond[color] = -1;
       }
+      this.syncWarning(color, st);
     }
 
     this.emitTick();
@@ -187,16 +215,8 @@ export class GameClock {
 
   private computeUrgentState(): UrgentCountdownState {
     if (!this.activeColor || this.unlimited) {
-      return {
-        active: false,
-        color: null,
-        secondsLeft: 0,
-        periodsLeft: 0,
-        totalWindowSeconds: 10,
-        isByoyomi: false,
-      };
+      return { active: false, color: null, secondsLeft: 0, periodsLeft: 0, totalWindowSeconds: 10, isByoyomi: false };
     }
-
     const st = this.activeColor === BLACK ? this.black : this.white;
     if (st.inByoyomi) {
       const sec = Math.ceil(st.byoyomiTimeLeft);
@@ -223,7 +243,6 @@ export class GameClock {
         };
       }
     }
-
     return {
       active: false,
       color: this.activeColor,
@@ -240,7 +259,6 @@ export class GameClock {
       white: { ...this.white },
       activeColor: this.activeColor,
     });
-
     if (this.callbacks.onUrgentCountdown) {
       const urgent = this.computeUrgentState();
       const sig = `${urgent.active}:${urgent.color}:${urgent.secondsLeft}:${urgent.periodsLeft}:${urgent.isByoyomi}`;
@@ -256,11 +274,8 @@ export class GameClock {
     const st = color === BLACK ? this.black : this.white;
     if (!st.inByoyomi) {
       const totalSec = Math.ceil(st.mainTimeLeft);
-      const m = Math.floor(totalSec / 60);
-      const s = totalSec % 60;
-      return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+      return `${String(Math.floor(totalSec / 60)).padStart(2, '0')}:${String(totalSec % 60).padStart(2, '0')}`;
     }
-    const sec = Math.ceil(st.byoyomiTimeLeft);
-    return `초읽기 ${sec}초 (${st.byoyomiPeriodsLeft}회)`;
+    return `초읽기 ${Math.ceil(st.byoyomiTimeLeft)}초 (${st.byoyomiPeriodsLeft}회)`;
   }
 }

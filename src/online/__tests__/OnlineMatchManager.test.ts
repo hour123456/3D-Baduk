@@ -1,144 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { BLACK, WHITE, GameConfig } from '../../rules/types';
-import { sanitizeNickname, ProfileManager } from '../../profile/ProfileManager';
-import { mqttTopicMatches } from '../MultiBrokerTransport';
-import { OnlineMatchCallbacks, OnlineMatchManager } from '../OnlineMatchManager';
+import { sanitizeNickname } from '../../profile/ProfileManager';
+import { mqttTopicMatches } from '../transport/MultiBrokerTransport';
+import { OnlineMatchManager } from '../OnlineMatchManager';
+import { OnlineRoleInfo, OnlineScoreAgreementState, RoomSummary } from '../types';
 import {
-  OnlineRoleInfo,
-  OnlineScoreAgreementState,
-  OnlineTransport,
-  OnlineTransportStatus,
-  RoomSummary,
-} from '../types';
-
-class InMemoryBrokerHub {
-  public clients = new Set<MockTransport>();
-  public retained = new Map<string, unknown>();
-
-  public broadcast(sender: MockTransport, topic: string, data: unknown, retain: boolean): void {
-    if (retain) {
-      if (data === null) this.retained.delete(topic);
-      else this.retained.set(topic, data);
-    }
-    for (const c of this.clients) {
-      if (c === sender) continue;
-      c.deliverIfSubscribed(topic, data);
-    }
-  }
-}
-
-class MockTransport implements OnlineTransport {
-  private hub: InMemoryBrokerHub;
-  private connected = false;
-  private subs = new Set<string>();
-  private msgHandlers = new Set<(topic: string, data: unknown) => void>();
-  private statusHandlers = new Set<(s: OnlineTransportStatus, l: string) => void>();
-
-  constructor(hub: InMemoryBrokerHub) {
-    this.hub = hub;
-    this.hub.clients.add(this);
-  }
-
-  public async connect(): Promise<void> {
-    this.connected = true;
-    for (const h of this.statusHandlers) h('connected', 'MockHub');
-  }
-
-  public disconnect(): void {
-    this.connected = false;
-    this.subs.clear();
-  }
-
-  public isConnected(): boolean {
-    return this.connected;
-  }
-
-  public getBrokerLabel(): string {
-    return 'MockHub';
-  }
-
-  public async subscribe(topic: string): Promise<void> {
-    this.subs.add(topic);
-    for (const [retTopic, retVal] of this.hub.retained.entries()) {
-      if (mqttTopicMatches(topic, retTopic)) {
-        for (const fn of this.msgHandlers) fn(retTopic, retVal);
-      }
-    }
-  }
-
-  public async unsubscribe(topic: string): Promise<void> {
-    this.subs.delete(topic);
-  }
-
-  public publish(topic: string, data: unknown, options?: { retain?: boolean }): void {
-    const clone = data === null ? null : JSON.parse(JSON.stringify(data));
-    this.hub.broadcast(this, topic, clone, Boolean(options?.retain));
-  }
-
-  public deliverIfSubscribed(topic: string, data: unknown): void {
-    for (const pattern of this.subs) {
-      if (mqttTopicMatches(pattern, topic)) {
-        for (const fn of this.msgHandlers) fn(topic, data);
-        break;
-      }
-    }
-  }
-
-  public onMessage(handler: (topic: string, data: unknown) => void): () => void {
-    this.msgHandlers.add(handler);
-    return () => this.msgHandlers.delete(handler);
-  }
-
-  public onStatusChange(
-    handler: (status: OnlineTransportStatus, brokerLabel: string) => void
-  ): () => void {
-    this.statusHandlers.add(handler);
-    return () => this.statusHandlers.delete(handler);
-  }
-}
-
-function makeFakeProfile(clientId: string, nickname: string): ProfileManager {
-  let currentNick = nickname;
-  return {
-    getProfile: () => ({ clientId, nickname: currentNick }),
-    getClientId: () => clientId,
-    getNickname: () => currentNick,
-    setNickname: (n: string) => {
-      currentNick = sanitizeNickname(n) || currentNick;
-      return currentNick;
-    },
-    onChange: () => () => {},
-  } as unknown as ProfileManager;
-}
-
-function makeBaseCallbacks(overrides: Partial<OnlineMatchCallbacks> = {}): OnlineMatchCallbacks {
-  return {
-    onStatusChange: () => {},
-    onPhaseChange: () => {},
-    onOpenRoomsUpdated: () => {},
-    onWaitingRoomReady: () => {},
-    onMatchStart: () => {},
-    onRemoteMove: () => {},
-    onRemotePass: () => {},
-    onRemoteDeadToggle: () => {},
-    onScoreAgreementChanged: () => {},
-    onScoreBothAgreed: () => {},
-    onRemoteScoreResume: () => {},
-    onRemoteResign: () => {},
-    onRemoteTimeout: () => {},
-    onUndoRequested: () => {},
-    onUndoResolved: () => {},
-    onRematchRequested: () => {},
-    onRematchDeclined: () => {},
-    onRemoteChat: () => {},
-    onOpponentLeft: () => {},
-    onLatencyUpdated: () => {},
-    onSyncRequested: () => null,
-    onSyncSnapshotReceived: () => {},
-    onError: () => {},
-    ...overrides,
-  };
-}
+  InMemoryBrokerHub,
+  MockTransport,
+  makeBaseCallbacks,
+  makeFakeProfile,
+} from './mockBroker';
 
 describe('Nickname & Online Multiplayer Engine', () => {
   it('sanitizes Korean and English nicknames and enforces 14-char limit', () => {
@@ -195,6 +66,8 @@ describe('Nickname & Online Multiplayer Engine', () => {
 
     await managerA.cancelMatchmakingOrRoom();
     await managerB.cancelMatchmakingOrRoom();
+    managerA.dispose();
+    managerB.dispose();
   });
 
   it('creates public room, lists in lobby, joins by code, syncs moves and mutual scoring agreement', async () => {
@@ -266,7 +139,7 @@ describe('Nickname & Online Multiplayer Engine', () => {
 
     expect(hostRole?.myColor).toBe(BLACK);
     expect(guestRole?.myColor).toBe(WHITE);
-    // In v3, active rooms stay listed as live in_game for spectating until host leaves
+    // Active rooms stay listed as live in_game for spectating until host/opponent leaves
     expect(guestRooms.length).toBe(1);
     expect(guestRooms[0].status).toBe('in_game');
 
@@ -294,6 +167,8 @@ describe('Nickname & Online Multiplayer Engine', () => {
 
     await host.cancelMatchmakingOrRoom();
     await guest.cancelMatchmakingOrRoom();
+    host.dispose();
+    guest.dispose();
   });
 
   it('separates Baduk and Omok Quick Match queues and preserves Omok room metadata', async () => {
@@ -352,5 +227,8 @@ describe('Nickname & Online Multiplayer Engine', () => {
     await badukSeeker.cancelMatchmakingOrRoom();
     await omokA.cancelMatchmakingOrRoom();
     await omokB.cancelMatchmakingOrRoom();
+    badukSeeker.dispose();
+    omokA.dispose();
+    omokB.dispose();
   });
 });

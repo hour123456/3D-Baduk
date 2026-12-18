@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { FastBoard } from '../FastBoard';
-import { isCapturedInLadder } from '../GoHeuristics';
-import { MctsEngine } from '../MctsEngine';
+import { FastBoard } from '../baduk/FastBoard';
+import { isCapturedInLadder } from '../baduk/GoTactics';
+import { BadukMctsEngine } from '../baduk/BadukMctsEngine';
+import { LruCache, buildBadukCacheKey } from '../core/LruCache';
+import { createCancelToken } from '../core/TimeBudget';
 import {
   AIDifficulty,
   BLACK,
@@ -14,8 +16,15 @@ import {
 import { GoEngine } from '../../rules/GoEngine';
 import { calculateScore, estimateDeadStones } from '../../rules/scoring';
 
-describe('MctsEngine & Tactical Heuristics', () => {
-  it('immediately captures an opponent group in Atari and never fills own true eye', () => {
+function makeBoard9(blackPts: Array<[number, number]>, whitePts: Array<[number, number]>): Uint8Array {
+  const board = new Uint8Array(81);
+  for (const [x, y] of blackPts) board[y * 9 + x] = BLACK;
+  for (const [x, y] of whitePts) board[y * 9 + x] = WHITE;
+  return board;
+}
+
+describe('BadukMctsEngine, FastBoard & GoTactics (v6)', () => {
+  it('immediately captures an opponent group in Atari with katago-neural backend and finite scoreLead', () => {
     const go = new GoEngine({
       boardSize: 9,
       ruleset: 'korean',
@@ -30,15 +39,14 @@ describe('MctsEngine & Tactical Heuristics', () => {
       byoyomiPeriods: 0,
     });
 
-    // Place White stone at (4,4) surrounded on 3 sides by Black at (3,4), (5,4), (4,3) -> only liberty is (4,5)!
     go.playMove(3, 4); // B
     go.playMove(4, 4); // W
     go.playMove(5, 4); // B
     go.playMove(0, 8); // W tenuki
-    go.playMove(4, 3); // B puts W(4,4) in Atari!
-    go.playMove(0, 7); // W blunders tenuki!
+    go.playMove(4, 3); // B puts W(4,4) in Atari
+    go.playMove(0, 7); // W blunders tenuki
 
-    const ai = new MctsEngine();
+    const ai = new BadukMctsEngine();
     const res = ai.chooseMove({
       board: go.board,
       size: 9,
@@ -60,20 +68,167 @@ describe('MctsEngine & Tactical Heuristics', () => {
     expect(Number.isFinite(res.scoreLead)).toBe(true);
   });
 
+  it('preserves FastBoard state & dual hash on superko-rejected capture and supports push/pop roundtrip', () => {
+    const fb = new FastBoard(9);
+    // White stone at (1,0) surrounded by Black at (0,0) and (2,0); capturing move is B(1,1)
+    fb.play(0 * 9 + 0, BLACK);
+    fb.play(0 * 9 + 2, BLACK);
+    fb.play(0 * 9 + 1, WHITE);
+
+    const gridBefore = new Uint8Array(fb.grid);
+    const hashBefore = fb.hash;
+    const hashHiBefore = fb.hashHi;
+    const hashLoBefore = fb.hashLo;
+    const koBefore = fb.koIdx;
+    const capBBefore = fb.capturesBlack;
+    const capWBefore = fb.capturesWhite;
+
+    // Predict the resulting post-capture hash using pushMove -> popMove
+    const capsPreview = fb.pushMove(1 * 9 + 1, BLACK);
+    expect(capsPreview).toBe(1);
+    const postCaptureHash = fb.hash;
+    expect(fb.grid[0 * 9 + 1]).toBe(EMPTY);
+    fb.popMove();
+
+    expect(fb.grid).toEqual(gridBefore);
+    expect(fb.hash).toBe(hashBefore);
+    expect(fb.hashHi).toBe(hashHiBefore);
+    expect(fb.hashLo).toBe(hashLoBefore);
+    expect(fb.capturesBlack).toBe(capBBefore);
+    expect(fb.capturesWhite).toBe(capWBefore);
+    expect(fb.koIdx).toBe(koBefore);
+    expect(fb.undoDepth).toBe(0);
+
+    // Reject capturing move via forbiddenHashes (superko) in both play() and pushMove()
+    const forbidden = new Set<bigint>([postCaptureHash]);
+    expect(fb.play(1 * 9 + 1, BLACK, forbidden)).toBe(-1);
+    expect(fb.grid).toEqual(gridBefore);
+    expect(fb.hash).toBe(hashBefore);
+    expect(fb.hashHi).toBe(hashHiBefore);
+    expect(fb.hashLo).toBe(hashLoBefore);
+    expect(fb.capturesBlack).toBe(capBBefore);
+    expect(fb.capturesWhite).toBe(capWBefore);
+    expect(fb.koIdx).toBe(koBefore);
+
+    const rejectRes = fb.pushMove(1 * 9 + 1, BLACK, (hi, lo) => forbidden.has((BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0)));
+    expect(rejectRes).toBe(-1);
+    expect(fb.grid).toEqual(gridBefore);
+    expect(fb.hash).toBe(hashBefore);
+    expect(fb.undoDepth).toBe(0);
+  });
+
+  it('exits early in FastBoard.analyzeChainInto once libertyCount reaches maxLimit', () => {
+    const fb = new FastBoard(9);
+    // Horizontal chain of 7 connected Black stones across row 4 with many liberties
+    for (let x = 1; x <= 7; x++) {
+      fb.play(4 * 9 + x, BLACK);
+    }
+    const out = { stoneCount: 0, libertyCount: 0, lib0: -1, lib1: -1 };
+    const ret = fb.analyzeChainInto(4 * 9 + 1, 2, out);
+    expect(ret).toBe(out);
+    expect(out.libertyCount).toBe(2);
+    expect(out.lib0).toBeGreaterThanOrEqual(0);
+    expect(out.lib1).toBeGreaterThanOrEqual(0);
+    // True early exit finds 2 liberties on the very first stone without traversing all 7 stones
+    expect(out.stoneCount).toBeLessThan(7);
+  });
+
+  it('isolates opponentPassed in LruCache/buildBadukCacheKey and respects cooperative cancelToken', () => {
+    const cache = new LruCache<string>(2);
+    const kFalse = buildBadukCacheKey(0x1234n, 9, 'korean', 6.5, BLACK, -1, false);
+    const kTrue = buildBadukCacheKey(0x1234n, 9, 'korean', 6.5, BLACK, -1, true);
+    const kThird = buildBadukCacheKey(0x5678n, 9, 'korean', 6.5, BLACK, -1, false);
+
+    expect(kFalse).not.toBe(kTrue);
+    cache.set(kFalse, 'active');
+    cache.set(kTrue, 'after-pass');
+    expect(cache.get(kFalse)).toBe('active');
+    expect(cache.get(kTrue)).toBe('after-pass');
+    // kTrue was most recently accessed, so inserting kThird evicts kFalse
+    cache.set(kThird, 'other');
+    expect(cache.get(kFalse)).toBeUndefined();
+    expect(cache.get(kTrue)).toBe('after-pass');
+
+    // Verify engine does not reuse opponentPassed:false cached eval when opponentPassed:true
+    const engine = new BadukMctsEngine();
+    const goBoard = makeBoard9(
+      [
+        [4, 4],
+        [3, 3],
+        [5, 5],
+      ],
+      [
+        [2, 2],
+        [6, 6],
+      ]
+    );
+    const rActive = engine.chooseMove({
+      board: goBoard,
+      size: 9,
+      color: BLACK,
+      ruleset: 'korean',
+      komi: 6.5,
+      koPoint: null,
+      captures: { black: 0, white: 0 },
+      lastMove: { x: 6, y: 6 },
+      opponentPassed: false,
+      moveCount: 5,
+      positionHashes: [],
+      difficulty: 2,
+    });
+    const rPassed = engine.chooseMove({
+      board: goBoard,
+      size: 9,
+      color: BLACK,
+      ruleset: 'korean',
+      komi: 6.5,
+      koPoint: null,
+      captures: { black: 0, white: 0 },
+      lastMove: null,
+      opponentPassed: true,
+      moveCount: 6,
+      positionHashes: [],
+      difficulty: 2,
+    });
+    expect(rActive.engineBackend).toBe('katago-neural');
+    expect(rPassed.engineBackend).toBe('katago-neural');
+    expect(Number.isFinite(rPassed.scoreLead)).toBe(true);
+
+    // Pre-cancelled token exits immediately with 0 MCTS simulations
+    const token = createCancelToken();
+    token.cancel();
+    const rCancelled = engine.chooseMove(
+      {
+        board: goBoard,
+        size: 9,
+        color: WHITE,
+        ruleset: 'korean',
+        komi: 6.5,
+        koPoint: null,
+        captures: { black: 0, white: 0 },
+        lastMove: null,
+        opponentPassed: false,
+        moveCount: 6,
+        positionHashes: [],
+        difficulty: 5,
+      },
+      token
+    );
+    expect(rCancelled.simulations).toBe(0);
+    expect(rCancelled.elapsedMs).toBeLessThan(150);
+  });
+
   it('detects classic Ladder (축) capture and Ladder Breaker (축머리) accurately', () => {
     const fb = new FastBoard(9);
-    // Classic Ladder setup around White(2,2): Black at (2,1), (1,2), and (1,3)
     fb.play(1 * 9 + 2, BLACK); // (2,1)
     fb.play(2 * 9 + 2, WHITE); // (2,2)
     fb.play(2 * 9 + 1, BLACK); // (1,2)
     fb.play(3 * 9 + 1, BLACK); // (1,3)
 
-    // 1) Clean board ahead: Black chases W(2,2) all the way to the edge and captures!
-    expect(isCapturedInLadder(fb, 2 * 9 + 2, BLACK, 0, 28)).toBe(true);
+    expect(isCapturedInLadder(fb, 2 * 9 + 2, BLACK, 28)).toBe(true);
 
-    // 2) Place a White Ladder-Breaker (축머리) stone along the diagonal path at (5,5)!
     fb.play(5 * 9 + 5, WHITE);
-    expect(isCapturedInLadder(fb, 2 * 9 + 2, BLACK, 0, 28)).toBe(false);
+    expect(isCapturedInLadder(fb, 2 * 9 + 2, BLACK, 28)).toBe(false);
   });
 
   it('operates cleanly across Lv.1 to Lv.5 on 19x19 opening', () => {
@@ -90,9 +245,9 @@ describe('MctsEngine & Tactical Heuristics', () => {
       byoyomiSeconds: 0,
       byoyomiPeriods: 0,
     });
-    go.playMove(15, 3); // Black plays 4-4 Hoshi
+    go.playMove(15, 3);
 
-    const ai = new MctsEngine();
+    const ai = new BadukMctsEngine();
     const resLv1 = ai.chooseMove({
       board: go.board,
       size: 19,
@@ -110,52 +265,7 @@ describe('MctsEngine & Tactical Heuristics', () => {
 
     expect(resLv1.coord).not.toBeNull();
     expect(go.validateMove(resLv1.coord!.x, resLv1.coord!.y, WHITE).valid).toBe(true);
-  });
-
-  it('returns ranked Top-3 hint suggestions with valid coordinates and bounded winrates', () => {
-    const go = new GoEngine({
-      boardSize: 9,
-      ruleset: 'korean',
-      handicap: 0,
-      komi: 6.5,
-      superko: true,
-      mode: 'ai',
-      humanColor: BLACK,
-      aiDifficulty: 3,
-      mainTimeSeconds: 0,
-      byoyomiSeconds: 0,
-      byoyomiPeriods: 0,
-    });
-    go.playMove(4, 4); // B
-    go.playMove(2, 2); // W
-
-    const ai = new MctsEngine();
-    const res = ai.chooseMove({
-      board: go.board,
-      size: 9,
-      color: BLACK,
-      ruleset: 'korean',
-      komi: 6.5,
-      koPoint: null,
-      captures: go.captures,
-      lastMove: { x: 2, y: 2 },
-      opponentPassed: false,
-      moveCount: 2,
-      positionHashes: Array.from(go.positionHashes).map((h) => h.toString()),
-      difficulty: 3,
-      gameType: 'baduk',
-      includeHints: true,
-    });
-
-    expect(res.coord).not.toBeNull();
-    expect(res.topSuggestions).toBeDefined();
-    expect(res.topSuggestions!.length).toBeGreaterThanOrEqual(1);
-    expect(res.topSuggestions!.length).toBeLessThanOrEqual(3);
-    for (const s of res.topSuggestions!) {
-      expect(s.winrate).toBeGreaterThanOrEqual(0);
-      expect(s.winrate).toBeLessThanOrEqual(1);
-      expect(go.validateMove(s.coord.x, s.coord.y, BLACK).valid).toBe(true);
-    }
+    expect(resLv1.engineBackend).toBe('katago-neural');
   });
 });
 
@@ -193,12 +303,6 @@ function createGo9Engine(aiDifficulty: AIDifficulty = 3): GoEngine {
   });
 }
 
-/**
- * Deterministic ordinary casual-human Baduk policy on 9x9:
- * - Plays basic captures, saves own chains in Atari, avoids self-atari and own true eyes
- * - Applies basic 3rd/4th-line opening instincts, local extension, and simple shape connections
- * - Does NOT perform MCTS, Snapback, Double-Atari, Nakade, or Ladder lookahead
- */
 function selectCasualBadukMove(go: GoEngine, rng: () => number): Coord | null {
   const size = go.size;
   const total = size * size;
@@ -233,6 +337,9 @@ function selectCasualBadukMove(go: GoEngine, rng: () => number): Coord | null {
     go.captures.white
   );
   const sim = new FastBoard(size);
+  const { neighbors, neighborOffsets: nOff, diagonals, diagonalOffsets: dOff } = fb.topology;
+  const ownChScratch = { stoneCount: 0, libertyCount: 0, lib0: -1, lib1: -1 };
+  const nbrChScratch = { stoneCount: 0, libertyCount: 0, lib0: -1, lib1: -1 };
 
   let bestCoord: Coord | null = null;
   let bestScore = -1e9;
@@ -272,28 +379,23 @@ function selectCasualBadukMove(go: GoEngine, rng: () => number): Coord | null {
       const captured = sim.play(idx, color);
       if (captured < 0) continue;
 
-      const afterOwn = sim.analyzeChain(idx, 4);
+      const afterOwn = sim.analyzeChainInto(idx, 4, ownChScratch);
       let score = 1.0 + rng() * 0.35;
 
-      if (captured > 0) {
-        score += 12.0 + captured * 6.0;
-      }
+      if (captured > 0) score += 12.0 + captured * 6.0;
       if (afterOwn.libertyCount === 1 && captured === 0) {
         score -= afterOwn.stoneCount >= 2 ? 45.0 : 25.0;
       }
 
-      const nbrs = fb.getNeighborsOffset(idx);
-      const diags = fb.getDiagonalsOffset(idx);
       let ownNbrs = 0;
       let oppNbrs = 0;
       let ownDiags = 0;
 
-      for (let i = 0; i < 4; i++) {
-        const n = nbrs[i];
-        if (n < 0) break;
+      for (let k = nOff[idx], end = nOff[idx + 1]; k < end; k++) {
+        const n = neighbors[k];
         if (fb.grid[n] === color) {
           ownNbrs++;
-          const beforeCh = fb.analyzeChain(n, 3);
+          const beforeCh = fb.analyzeChainInto(n, 3, nbrChScratch);
           if (beforeCh.libertyCount === 1 && afterOwn.libertyCount >= 2) {
             score += 9.5 + beforeCh.stoneCount * 4.5;
           } else if (beforeCh.libertyCount === 2 && afterOwn.libertyCount >= 3) {
@@ -302,20 +404,15 @@ function selectCasualBadukMove(go: GoEngine, rng: () => number): Coord | null {
         } else if (fb.grid[n] === opp) {
           oppNbrs++;
           if (sim.grid[n] === opp) {
-            const oppAfter = sim.analyzeChain(n, 3);
-            if (oppAfter.libertyCount === 1) {
-              score += 4.0 + oppAfter.stoneCount * 2.2;
-            } else if (oppAfter.libertyCount === 2) {
-              score += 1.4;
-            }
+            const oppAfter = sim.analyzeChainInto(n, 3, nbrChScratch);
+            if (oppAfter.libertyCount === 1) score += 4.0 + oppAfter.stoneCount * 2.2;
+            else if (oppAfter.libertyCount === 2) score += 1.4;
           }
         }
       }
 
-      for (let i = 0; i < 4; i++) {
-        const d = diags[i];
-        if (d < 0) break;
-        if (fb.grid[d] === color) ownDiags++;
+      for (let k = dOff[idx], end = dOff[idx + 1]; k < end; k++) {
+        if (fb.grid[diagonals[k]] === color) ownDiags++;
       }
 
       if (ownDiags >= 1 && ownNbrs === 1 && oppNbrs >= 1) score += 2.2;
@@ -345,9 +442,7 @@ function selectCasualBadukMove(go: GoEngine, rng: () => number): Coord | null {
     }
   }
 
-  if (scoreInfo && scoreInfo.dameCount === 0 && bestScore < 4.0) {
-    return null;
-  }
+  if (scoreInfo && scoreInfo.dameCount === 0 && bestScore < 4.0) return null;
   return bestCoord;
 }
 
@@ -359,11 +454,8 @@ function playFullBaduk9Match(
   const go = createGo9Engine(3);
   for (let m = 0; m < maxPlies && go.phase === 'playing'; m++) {
     const coord = go.currentTurn === BLACK ? blackMove(go) : whiteMove(go);
-    if (!coord) {
-      go.pass();
-    } else if (!go.playMove(coord.x, coord.y).valid) {
-      go.pass();
-    }
+    if (!coord) go.pass();
+    else if (!go.playMove(coord.x, coord.y).valid) go.pass();
   }
   const dead = estimateDeadStones(go.board, 9);
   const sc = calculateScore({
@@ -377,7 +469,7 @@ function playFullBaduk9Match(
   return sc.winner;
 }
 
-function makeMctsPolicy(ai: MctsEngine, difficulty: AIDifficulty): (go: GoEngine) => Coord | null {
+function makeMctsPolicy(ai: BadukMctsEngine, difficulty: AIDifficulty): (go: GoEngine) => Coord | null {
   return (go: GoEngine) => {
     const last = go.history.length > 0 ? go.history[go.history.length - 1] : null;
     return ai.chooseMove({
@@ -397,13 +489,6 @@ function makeMctsPolicy(ai: MctsEngine, difficulty: AIDifficulty): (go: GoEngine
   };
 }
 
-function makeBoard9(blackPts: Array<[number, number]>, whitePts: Array<[number, number]>): Uint8Array {
-  const board = new Uint8Array(81);
-  for (const [x, y] of blackPts) board[y * 9 + x] = BLACK;
-  for (const [x, y] of whitePts) board[y * 9 + x] = WHITE;
-  return board;
-}
-
 function buildBalancedLateMidgame9(seed: number, plies = 58): GoEngine {
   const go = createGo9Engine(3);
   const rng = createDeterministicRng(seed);
@@ -415,11 +500,10 @@ function buildBalancedLateMidgame9(seed: number, plies = 58): GoEngine {
   return go;
 }
 
-describe('MctsEngine Difficulty Calibration & Benchmarks', () => {
-  it('enforces sharp tactical Hint Contract at Lv.3 (Snapback & Double Atari)', () => {
-    const ai = new MctsEngine();
+describe('BadukMctsEngine Difficulty Calibration & Benchmarks (v6)', () => {
+  it('enforces sharp tactical Hint Contract at Lv.1..3 (Snapback & Double Atari, aligned legal topSuggestions)', () => {
+    const ai = new BadukMctsEngine();
 
-    // Snapback (환격) throw-in at (2,1)
     const snapbackBoard = makeBoard9(
       [
         [1, 0],
@@ -439,26 +523,6 @@ describe('MctsEngine Difficulty Calibration & Benchmarks', () => {
         [1, 2],
       ]
     );
-    const snapHint = ai.chooseMove({
-      board: snapbackBoard,
-      size: 9,
-      color: BLACK,
-      ruleset: 'korean',
-      komi: 6.5,
-      koPoint: null,
-      captures: { black: 0, white: 0 },
-      lastMove: { x: 1, y: 2 },
-      opponentPassed: false,
-      moveCount: 13,
-      positionHashes: [],
-      difficulty: 3,
-      gameType: 'baduk',
-      includeHints: true,
-    });
-    expect(snapHint.coord).toEqual({ x: 2, y: 1 });
-    expect(snapHint.topSuggestions?.[0].coord).toEqual({ x: 2, y: 1 });
-
-    // Double Atari (양단수) at (4,4)
     const doubleAtariBoard = makeBoard9(
       [
         [2, 4],
@@ -473,31 +537,71 @@ describe('MctsEngine Difficulty Calibration & Benchmarks', () => {
         [2, 3],
       ]
     );
-    const doubleHint = ai.chooseMove({
-      board: doubleAtariBoard,
-      size: 9,
-      color: BLACK,
-      ruleset: 'korean',
-      komi: 6.5,
-      koPoint: null,
-      captures: { black: 0, white: 0 },
-      lastMove: { x: 2, y: 3 },
-      opponentPassed: false,
-      moveCount: 8,
-      positionHashes: [],
-      difficulty: 3,
-      gameType: 'baduk',
-      includeHints: true,
-    });
-    expect(doubleHint.coord).toEqual({ x: 4, y: 4 });
-    expect(doubleHint.topSuggestions?.[0].coord).toEqual({ x: 4, y: 4 });
+
+    for (const difficulty of [1, 2, 3] as AIDifficulty[]) {
+      const snapHint = ai.chooseMove({
+        board: snapbackBoard,
+        size: 9,
+        color: BLACK,
+        ruleset: 'korean',
+        komi: 6.5,
+        koPoint: null,
+        captures: { black: 0, white: 0 },
+        lastMove: { x: 1, y: 2 },
+        opponentPassed: false,
+        moveCount: 13,
+        positionHashes: [],
+        difficulty,
+        gameType: 'baduk',
+        includeHints: true,
+      });
+      expect(snapHint.engineBackend).toBe('katago-neural');
+      expect(Number.isFinite(snapHint.scoreLead)).toBe(true);
+      expect(snapHint.coord).toEqual({ x: 2, y: 1 });
+      expect(snapHint.topSuggestions).toBeDefined();
+      expect(snapHint.topSuggestions!.length).toBeGreaterThanOrEqual(1);
+      expect(snapHint.topSuggestions!.length).toBeLessThanOrEqual(3);
+      expect(snapHint.topSuggestions![0].coord).toEqual(snapHint.coord);
+      for (const s of snapHint.topSuggestions!) {
+        expect(s.winrate).toBeGreaterThanOrEqual(0);
+        expect(s.winrate).toBeLessThanOrEqual(1);
+        expect(snapbackBoard[s.coord.y * 9 + s.coord.x]).toBe(EMPTY);
+      }
+
+      const doubleHint = ai.chooseMove({
+        board: doubleAtariBoard,
+        size: 9,
+        color: BLACK,
+        ruleset: 'korean',
+        komi: 6.5,
+        koPoint: null,
+        captures: { black: 0, white: 0 },
+        lastMove: { x: 2, y: 3 },
+        opponentPassed: false,
+        moveCount: 8,
+        positionHashes: [],
+        difficulty,
+        gameType: 'baduk',
+        includeHints: true,
+      });
+      expect(doubleHint.engineBackend).toBe('katago-neural');
+      expect(doubleHint.coord).toEqual({ x: 4, y: 4 });
+      expect(doubleHint.topSuggestions!.length).toBeGreaterThanOrEqual(1);
+      expect(doubleHint.topSuggestions!.length).toBeLessThanOrEqual(3);
+      expect(doubleHint.topSuggestions![0].coord).toEqual(doubleHint.coord);
+      for (const s of doubleHint.topSuggestions!) {
+        expect(s.winrate).toBeGreaterThanOrEqual(0);
+        expect(s.winrate).toBeLessThanOrEqual(1);
+        expect(doubleAtariBoard[s.coord.y * 9 + s.coord.x]).toBe(EMPTY);
+      }
+    }
   });
 
   it(
     'maintains monotonic strength progression (Lv.1 < Lv.2 < Lv.3 < Lv.4 <= Lv.5)',
     () => {
       withSeededRandom(20261114, () => {
-        const ai = new MctsEngine();
+        const ai = new BadukMctsEngine();
 
         const runHeadToHead9 = (high: AIDifficulty, low: AIDifficulty, games: number): number => {
           let highWins = 0;
@@ -518,7 +622,6 @@ describe('MctsEngine Difficulty Calibration & Benchmarks', () => {
         expect(lv2VsLv1).toBeGreaterThan(0.5);
         expect(lv3VsLv2).toBeGreaterThan(0.5);
 
-        // Curated 9x9 Tactical Suite verifying Lv.1..3 < Lv.4 <= Lv.5
         const snapbackBoard = makeBoard9(
           [
             [1, 0],
@@ -604,7 +707,7 @@ describe('MctsEngine Difficulty Calibration & Benchmarks', () => {
     'allows casual-human baseline >= 50% winrate vs Lv.1..3 while Lv.4 and Lv.5 beat casual baseline',
     () => {
       withSeededRandom(3030, () => {
-        const ai = new MctsEngine();
+        const ai = new BadukMctsEngine();
 
         const runCasualVsAiFull = (diff: AIDifficulty, games: number): number => {
           let casualWins = 0;
@@ -629,7 +732,6 @@ describe('MctsEngine Difficulty Calibration & Benchmarks', () => {
         expect(casualVsLv2).toBeGreaterThanOrEqual(0.5);
         expect(casualVsLv3).toBeGreaterThanOrEqual(0.5);
 
-        // Balanced 9x9 late-midgame finishes from 58-move contested positions (seeds verified within +/- 2.5 pts)
         const balancedSeeds58 = [1038, 2249];
         const runCasualVsCompetitive = (diff: AIDifficulty): number => {
           let casualWins = 0;

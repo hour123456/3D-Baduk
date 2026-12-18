@@ -1,0 +1,34 @@
+/* ============================================================================
+ * Sudam (手談) v6.0 — Stylesheet Entry & Deterministic Cascade Layer Order
+ * ============================================================================ */
+
+@layer base, hud, modals, lobby, mobile, state;
+
+@import './tokens.css';
+@import './base.css';
+@import './hud.css';
+@import './modals.css';
+@import './lobby-chat.css';
+@import './mobile.css';
+
+/* State layer cleanly enforces hidden/layout/spectator visibility (no !important) */
+@layer state {
+  [hidden],
+  .hidden {
+    display: none;
+  }
+
+  body[data-ui-layout='mobile'] .top-bar,
+  body[data-ui-layout='mobile'] .players-hud-row .player-col-wrap,
+  body[data-ui-layout='mobile'] .bottom-dock,
+  body[data-ui-layout='mobile'] #web-live-users-badge {
+    display: none;
+  }
+
+  .spectator-mode #btn-pass,
+  .spectator-mode #btn-undo,
+  .spectator-mode #btn-resign,
+  .spectator-mode #btn-ai-hint {
+    display: none;
+  }
+}

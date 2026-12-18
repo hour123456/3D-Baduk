@@ -1,0 +1,113 @@
+/* ============================================================================
+ * Sudam (手談) v6.0 — Design Tokens, Z-Index Scale & Quality/Motion Modes
+ * ============================================================================ */
+
+:root {
+  /* Core Hanok wood & ink palette */
+  --bg-deep: #120e0a;
+  --bg-surface: #1b140f;
+  --panel-bg: rgba(22, 17, 13, 0.84);
+  --panel-bg-strong: rgba(24, 18, 14, 0.94);
+  --panel-bg-elevated: rgba(32, 24, 18, 0.97);
+  --panel-bg-inset: rgba(12, 9, 7, 0.56);
+  --panel-border: rgba(220, 166, 88, 0.28);
+  --panel-border-subtle: rgba(255, 238, 210, 0.12);
+  --panel-border-ultra: rgba(235, 194, 114, 0.36);
+
+  /* Unified burnished gold tokens */
+  --gold: #dca658;
+  --gold-bright: #f3c67c;
+  --gold-deep: #b27829;
+  --gold-soft: rgba(220, 166, 88, 0.16);
+  --gold-glow: rgba(230, 184, 92, 0.34);
+
+  /* Semantic accents */
+  --vermilion: #cf4430;
+  --vermilion-bright: #ff8e7e;
+  --vermilion-soft: rgba(207, 68, 48, 0.2);
+  --jade: #5b9b82;
+  --jade-bright: #8ee4bd;
+  --jade-soft: rgba(91, 155, 130, 0.18);
+  --sky: #58aff0;
+  --sky-bright: #9ad4ff;
+  --sky-soft: rgba(88, 175, 240, 0.16);
+
+  /* Typography & text hierarchy */
+  --text-main: #f4ede1;
+  --text-muted: #b8aa96;
+  --text-dim: #847664;
+  --text-inverse: #17110a;
+  --font-sans: 'Pretendard Variable', 'Pretendard', 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif;
+  --font-mono: 'Consolas', 'Courier New', monospace;
+  --font-numeric: tabular-nums;
+
+  /* Spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 26px;
+
+  /* Radii scale */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 11px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-pill: 999px;
+
+  /* Elevation & backdrop blur tokens */
+  --shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.42);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.56);
+  --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.64);
+  --shadow-ultra: 0 12px 32px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 232, 180, 0.16);
+  --blur-hud: blur(12px);
+  --blur-panel: blur(14px);
+  --blur-strong: blur(16px);
+  --blur-modal: blur(6px);
+
+  /* Motion tokens */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 0.14s;
+  --dur-base: 0.2s;
+  --dur-slow: 0.3s;
+
+  /* Explicit z-index hierarchy (Admin console occupies 8600-8660) */
+  --z-canvas: 1;
+  --z-hud: 10;
+  --z-countdown: 20;
+  --z-floating: 30;
+  --z-presence: 35;
+  --z-modal: 50;
+  --z-prompt: 60;
+  --z-confirm: 70;
+  --z-admin: 8600;
+  --z-toast: 10200;
+}
+
+/* Standard quality fallback: remove expensive backdrop blurs over WebGL */
+body[data-visual-quality='standard'] {
+  --blur-hud: none;
+  --blur-panel: none;
+  --blur-strong: none;
+  --blur-modal: none;
+  --panel-bg: rgba(22, 17, 13, 0.94);
+  --panel-bg-strong: rgba(24, 18, 14, 0.97);
+}
+
+.tabular-nums {
+  font-variant-numeric: var(--font-numeric);
+}
+
+/* Respect user reduced-motion preference globally */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    transition-duration: 0.01ms;
+    scroll-behavior: auto;
+  }
+}

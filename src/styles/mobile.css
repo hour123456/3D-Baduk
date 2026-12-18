@@ -1,0 +1,166 @@
+/* Sudam (手談) v6.0 — Dedicated Mobile Layout (body[data-ui-layout="mobile"]) */
+@layer mobile {
+  .mobile-only { display: none; }
+
+  /* Coordinated vertical stack offset prevents floating overlay collisions */
+  body[data-ui-layout='mobile'] {
+    --mobile-safe-top: max(4px, env(safe-area-inset-top));
+    --mobile-safe-bottom: max(6px, env(safe-area-inset-bottom));
+    --mobile-dock-h: 58px;
+    --mobile-self-h: 44px;
+    --mobile-pending-offset: 0px;
+    --mobile-stack-bottom: calc(
+      var(--mobile-safe-bottom) + var(--mobile-dock-h) + var(--mobile-self-h) + var(--mobile-pending-offset) + 12px
+    );
+  }
+  body[data-ui-layout='mobile']:has(#pending-move-bar:not(.hidden)) { --mobile-pending-offset: 66px; }
+  body[data-ui-layout='mobile'] #ui-root {
+    padding: var(--mobile-safe-top) max(6px, env(safe-area-inset-right))
+      var(--mobile-safe-bottom) max(6px, env(safe-area-inset-left));
+  }
+  body[data-ui-layout='mobile'] .mobile-only { display: flex; }
+
+  /* Mobile top bar (>=44px touch targets) */
+  body[data-ui-layout='mobile'] .mobile-top-bar {
+    align-items: center; justify-content: space-between; gap: 6px; padding: 4px 6px;
+    border-radius: var(--radius-md); background: var(--panel-bg);
+    border: 1px solid var(--panel-border); backdrop-filter: var(--blur-hud);
+  }
+  body[data-ui-layout='mobile'] .mob-top-left { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
+  body[data-ui-layout='mobile'] .mob-top-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  body[data-ui-layout='mobile'] .mob-brand-seal {
+    width: 24px; height: 24px; border-radius: 5px;
+    background: linear-gradient(135deg, #c93d2b, #8f2215); color: #fff6ec;
+    font-size: 11px; font-weight: 800; display: grid; place-items: center; flex-shrink: 0;
+  }
+  body[data-ui-layout='mobile'] .mob-title {
+    font-size: 12.5px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  body[data-ui-layout='mobile'] .mob-online-badge {
+    font-size: 10px; padding: 2px 6px; border-radius: var(--radius-pill);
+    background: var(--jade-soft); color: #9bf0be; white-space: nowrap;
+  }
+  body[data-ui-layout='mobile'] .mobile-top-bar .btn-sm {
+    min-height: 44px; min-width: 44px; padding: 4px 7px; font-size: 11.5px;
+  }
+
+  /* Compact opponent & self strips */
+  body[data-ui-layout='mobile'] .mobile-player-strip {
+    margin-top: 5px; align-items: center; justify-content: space-between; gap: var(--space-2);
+    min-height: 38px; padding: 5px 10px; border-radius: var(--radius-md);
+    background: rgba(18, 14, 10, 0.8); border: 1px solid rgba(255, 255, 255, 0.1);
+    backdrop-filter: var(--blur-hud);
+  }
+  body[data-ui-layout='mobile'] .mobile-player-strip.self { margin-top: 0; margin-bottom: 6px; }
+  body[data-ui-layout='mobile'] .mobile-player-strip.active-turn {
+    border-color: rgba(235, 184, 92, 0.78); box-shadow: 0 0 14px var(--gold-glow);
+  }
+  body[data-ui-layout='mobile'] .mob-player-left,
+  body[data-ui-layout='mobile'] .mob-player-right { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  body[data-ui-layout='mobile'] .mob-dot { width: 14px; height: 14px; flex-shrink: 0; }
+  body[data-ui-layout='mobile'] .mob-player-name {
+    font-size: 12.5px; font-weight: 700; max-width: 128px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  body[data-ui-layout='mobile'] .mob-coord-badge {
+    font-size: 10px; padding: 2px 6px; border-radius: var(--radius-xs);
+    background: rgba(255, 255, 255, 0.08); color: #e6d5bc;
+    max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  body[data-ui-layout='mobile'] .mob-cap-pill { font-size: 11px; color: var(--text-muted); font-variant-numeric: var(--font-numeric); }
+  body[data-ui-layout='mobile'] .mob-clock-pill {
+    font-size: 12px; font-weight: 800; font-variant-numeric: var(--font-numeric);
+    padding: 2px 7px; border-radius: var(--radius-xs); background: rgba(0, 0, 0, 0.35);
+  }
+  body[data-ui-layout='mobile'] .mob-clock-pill.urgent { color: var(--vermilion-bright); background: rgba(205, 50, 42, 0.3); }
+
+  /* Adaptive mobile bottom dock: zero empty column gaps when items hide */
+  body[data-ui-layout='mobile'] .mobile-bottom-dock {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+    gap: 5px; width: 100%; padding: 6px; border-radius: var(--radius-lg);
+    background: var(--panel-bg-strong); border: 1px solid var(--panel-border); backdrop-filter: var(--blur-hud);
+  }
+  body[data-ui-layout='mobile'] .mob-dock-btn { min-height: 44px; padding: 6px 4px; font-size: 12px; }
+  body[data-ui-layout='mobile'] .spectator-mode #mob-btn-pass,
+  body[data-ui-layout='mobile'] .spectator-mode #mob-btn-undo,
+  body[data-ui-layout='mobile'] .spectator-mode #mob-btn-ai-hint { opacity: 0.38; pointer-events: none; }
+
+  /* Mutually exclusive More Sheet & Chat Popover share --mobile-stack-bottom */
+  body[data-ui-layout='mobile'] .mobile-more-sheet {
+    position: fixed; left: 8px; right: 8px; bottom: var(--mobile-stack-bottom);
+    z-index: calc(var(--z-floating) + 2); flex-direction: column; gap: 10px;
+    padding: var(--space-3); border-radius: 16px; background: rgba(22, 17, 13, 0.97);
+    border: 1px solid var(--panel-border); box-shadow: var(--shadow-lg);
+    max-height: calc(100dvh - var(--mobile-stack-bottom) - 64px); overflow-y: auto;
+  }
+  body[data-ui-layout='mobile'] .mob-sheet-header {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12.5px; font-weight: 700; color: var(--gold-bright);
+  }
+  body[data-ui-layout='mobile'] .mob-sheet-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px;
+  }
+  body[data-ui-layout='mobile'] .mob-sheet-grid .btn-sm { min-height: 44px; font-size: 12px; padding: 6px; }
+  body[data-ui-layout='mobile'] .mob-audio-row {
+    display: flex; align-items: center; gap: 10px; padding: 6px 8px;
+    border-radius: var(--radius-md); background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--panel-border-subtle);
+  }
+  body[data-ui-layout='mobile'] .mob-audio-row .btn-sm { min-height: 44px; flex-shrink: 0; }
+  body[data-ui-layout='mobile'] .mob-volume-slider { flex: 1; min-height: 36px; accent-color: var(--gold); }
+
+  body[data-ui-layout='mobile'] .chat-popover {
+    position: fixed; left: 8px; right: 8px; bottom: var(--mobile-stack-bottom);
+    width: auto; max-height: calc(100dvh - var(--mobile-stack-bottom) - 64px);
+  }
+  body[data-ui-layout='mobile']:has(#mobile-more-sheet:not(.hidden)) #chat-popover { display: none; }
+
+  /* Pending move bar touch targets */
+  body[data-ui-layout='mobile'] #pending-move-bar {
+    width: 100%; justify-content: space-between; padding: 6px 8px; gap: 6px; margin-bottom: 4px;
+  }
+  body[data-ui-layout='mobile'] .nudge-btn { width: 44px; height: 44px; font-size: 15px; }
+  body[data-ui-layout='mobile'] .btn-confirm-move,
+  body[data-ui-layout='mobile'] .btn-cancel-move { min-height: 44px; padding: 8px 14px; font-size: 13px; }
+
+  /* Tutorial coach panel lifts to top when bottom sheet/chat is open */
+  body[data-ui-layout='mobile'] .tutorial-coach-panel {
+    left: 8px; right: 8px; width: auto; bottom: var(--mobile-stack-bottom); padding: 10px var(--space-3);
+  }
+  body[data-ui-layout='mobile']:has(#mobile-more-sheet:not(.hidden)) .tutorial-coach-panel,
+  body[data-ui-layout='mobile']:has(#chat-popover:not(.hidden)) .tutorial-coach-panel {
+    top: calc(var(--mobile-safe-top) + 104px); bottom: auto; max-height: 34dvh; overflow-y: auto;
+  }
+
+  /* Byoyomi countdown & toasts pin below top HUD (never collide with bottom stack) */
+  body[data-ui-layout='mobile'] .byoyomi-countdown-banner {
+    top: calc(var(--mobile-safe-top) + 104px); bottom: auto;
+    padding: 8px 14px; width: min(320px, calc(100vw - 20px));
+  }
+  body[data-ui-layout='mobile'] .toast-container {
+    top: calc(var(--mobile-safe-top) + 56px); bottom: auto; width: calc(100vw - 20px);
+  }
+  body[data-ui-layout='mobile'] .toast-item { font-size: 12px; padding: 7px 14px; max-width: 100%; text-align: center; }
+
+  /* Mobile modal sizing & >=44px touch controls */
+  body[data-ui-layout='mobile'] .modal-backdrop { padding: 8px; }
+  body[data-ui-layout='mobile'] .modal-card,
+  body[data-ui-layout='mobile'] .modal-card.modal-compact,
+  body[data-ui-layout='mobile'] .modal-card.modal-options-card,
+  body[data-ui-layout='mobile'] .modal-card.modal-tutorial-card,
+  body[data-ui-layout='mobile'] .modal-card.modal-confirm-card,
+  body[data-ui-layout='mobile'] .modal-card.modal-ban-card {
+    width: calc(100vw - 16px); max-height: calc(100dvh - 16px);
+    padding: var(--space-4) 14px; border-radius: 16px;
+  }
+  body[data-ui-layout='mobile'] .seg-btn,
+  body[data-ui-layout='mobile'] .modal-card .btn { min-height: 44px; }
+
+  @media (max-width: 420px) {
+    body[data-ui-layout='mobile'] .form-row-2 { grid-template-columns: 1fr; }
+  }
+  @media (orientation: landscape) and (max-height: 500px) {
+    body[data-ui-layout='mobile'] .byoyomi-countdown-banner { top: calc(var(--mobile-safe-top) + 56px); }
+    body[data-ui-layout='mobile'] .mob-sheet-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  }
+}

@@ -32,6 +32,12 @@ export interface Coord {
   y: number;
 }
 
+export interface SetupStone {
+  x: number;
+  y: number;
+  color: StoneColor;
+}
+
 export interface GameConfig {
   gameType?: GameType;
   omokRuleset?: OmokRulesetType;
@@ -57,7 +63,8 @@ export interface MoveRecord {
   coord: Coord | null; // null = PASS (한수쉼)
   captured: Coord[];
   koPointAfter: Coord | null;
-  boardBefore: Uint8Array;
+  /** Optional legacy field kept for Wave 3 transition; engines no longer allocate per-move copies. */
+  boardBefore?: Uint8Array;
   boardAfter: Uint8Array;
   capturesAfter: { black: number; white: number }; // stones captured BY black / BY white
   hashAfter: bigint;
@@ -82,21 +89,15 @@ export type WinReason = 'score' | 'resign' | 'timeout' | 'five_in_row' | 'draw';
 export interface ScoreBreakdown {
   ruleset: RulesetType;
   komi: number;
-  // Territory intersections (empty points surrounded exclusively by live stones of one color + dead opponent stone intersections)
   blackTerritory: number;
   whiteTerritory: number;
-  // Alive stones currently on board
   blackAliveStones: number;
   whiteAliveStones: number;
-  // Prisoners captured during play
   blackCapturesDuringPlay: number; // White stones captured by Black
   whiteCapturesDuringPlay: number; // Black stones captured by White
-  // Dead stones marked at scoring
   deadBlackStones: number;
   deadWhiteStones: number;
-  // Neutral dame intersections
   dameCount: number;
-  // Final totals
   blackTotal: number;
   whiteTotal: number;
   winner: PlayerColor | 'draw';
@@ -114,26 +115,38 @@ export interface GameResult {
   summaryText: string;
 }
 
-declare global {
-  interface Window {
-    electronAPI?: {
-      isElectron: boolean;
-      isAdmin?: boolean;
-      saveSgf: (content: string, defaultName?: string) => Promise<{ canceled: boolean; filePath?: string }>;
-      openSgf: () => Promise<{ canceled: boolean; content?: string; fileName?: string }>;
-      toggleFullscreen: () => Promise<boolean>;
-      adminSignPayload?: (canonicalJson: string) => Promise<string>;
-      adminDecryptIp?: (encryptedB64: string) => Promise<string>;
-      adminLoadBanRegistry?: () => Promise<unknown>;
-      adminSaveBanRegistry?: (data: unknown) => Promise<boolean>;
-      adminLoadClosedRooms?: () => Promise<unknown>;
-      adminSaveClosedRooms?: (data: unknown) => Promise<boolean>;
-      katagoAnalyze?: (
-        payload: import('../ai/MctsEngine').AISearchRequest
-      ) => Promise<{ available: boolean; result?: import('../ai/MctsEngine').AISearchResult }>;
-      katagoCancel?: () => Promise<boolean>;
-      katagoStatus?: () => Promise<{ nativeAvailable: boolean; modelName: string }>;
-      readKataGoWeights?: () => Promise<Uint8Array | null>;
-    };
-  }
+export interface BoardSnapshot {
+  board: Uint8Array;
+  captures: { black: number; white: number };
+  lastMove: MoveRecord | null;
+  nextTurn: PlayerColor;
+}
+
+export interface BoardEngine {
+  config: GameConfig;
+  size: BoardSize;
+  board: Uint8Array;
+  initialBoard: Uint8Array;
+  initialHash: bigint;
+  currentHash: bigint;
+  currentTurn: PlayerColor;
+  phase: GamePhase;
+  koPoint: Coord | null;
+  captures: { black: number; white: number };
+  consecutivePasses: number;
+  history: MoveRecord[];
+  result: GameResult | null;
+  reset(newConfig?: Partial<GameConfig>): void;
+  getStone(x: number, y: number): StoneColor;
+  setSetupStones(stones: ReadonlyArray<SetupStone>): void;
+  setCustomSetupStone(x: number, y: number, color: StoneColor): void;
+  canPlay(x: number, y: number, color?: PlayerColor): boolean;
+  validateMove(x: number, y: number, color?: PlayerColor): MoveValidation;
+  playMove(x: number, y: number): MoveValidation & { record?: MoveRecord };
+  pass(): MoveRecord | null;
+  resign(resigningColor: PlayerColor): GameResult;
+  timeout(timedOutColor: PlayerColor): GameResult;
+  undo(steps?: number): boolean;
+  getSnapshotAtMove(moveNumber: number): BoardSnapshot;
+  getIllegalReasonKorean(reason?: string): string;
 }

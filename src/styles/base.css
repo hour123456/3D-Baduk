@@ -1,0 +1,296 @@
+/* ============================================================================
+ * Sudam (手談) v6.0 — Reset, Root Shell, Buttons, Inputs & Focus Rings
+ * ============================================================================ */
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+  }
+
+  html,
+  body {
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    overflow: hidden;
+    overscroll-behavior: none;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    background: var(--bg-deep);
+    color: var(--text-main);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  #canvas-container {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: var(--z-canvas);
+  }
+
+  #canvas-container canvas {
+    display: block;
+    touch-action: none;
+  }
+
+  #ui-root {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-hud);
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: max(12px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+      max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  }
+
+  .interactive {
+    pointer-events: auto;
+  }
+
+  input,
+  textarea,
+  .selectable-text {
+    user-select: text;
+  }
+
+  /* Accessible keyboard focus indicator */
+  :focus-visible {
+    outline: 2px solid var(--gold-bright);
+    outline-offset: 2px;
+  }
+
+  /* Unified button system */
+  .btn {
+    appearance: none;
+    border: 1px solid var(--panel-border-subtle);
+    background: rgba(255, 245, 230, 0.06);
+    color: var(--text-main);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 7px 12px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition:
+      background var(--dur-fast) ease,
+      border-color var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      transform var(--dur-fast) ease;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
+  .btn:hover:not(:disabled) {
+    background: var(--gold-soft);
+    border-color: var(--gold);
+    color: #fff;
+  }
+
+  .btn:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+
+  .btn:disabled {
+    opacity: 0.38;
+    cursor: not-allowed;
+  }
+
+  .btn-gold {
+    background: linear-gradient(135deg, var(--gold), var(--gold-deep));
+    border-color: var(--gold-bright);
+    color: var(--text-inverse);
+    font-weight: 700;
+  }
+
+  .btn-gold:hover:not(:disabled) {
+    background: linear-gradient(135deg, var(--gold-bright), var(--gold));
+    color: var(--text-inverse);
+  }
+
+  .btn-danger {
+    border-color: rgba(207, 68, 48, 0.48);
+    color: var(--vermilion-bright);
+  }
+
+  .btn-danger:hover:not(:disabled) {
+    background: var(--vermilion-soft);
+    border-color: var(--vermilion);
+    color: #fff;
+  }
+
+  .btn-active {
+    background: rgba(220, 166, 88, 0.24);
+    border-color: var(--gold);
+    color: var(--gold-bright);
+  }
+
+  .btn-ai-hint {
+    border-color: rgba(114, 214, 152, 0.45);
+    color: #9bf0ba;
+  }
+
+  .btn-ai-hint:hover:not(:disabled) {
+    background: rgba(114, 214, 152, 0.16);
+    border-color: var(--jade-bright);
+    color: #d9ffea;
+  }
+
+  .btn-spectate {
+    background: linear-gradient(135deg, #2d5e7a, #1d4158);
+    border-color: rgba(124, 200, 245, 0.45);
+    color: #ecf8ff;
+  }
+
+  .btn-spectate:hover:not(:disabled) {
+    background: linear-gradient(135deg, #367294, #24516e);
+    border-color: var(--sky-bright);
+  }
+
+  .btn-tutorial-nav {
+    background: linear-gradient(135deg, rgba(64, 128, 102, 0.34), rgba(38, 86, 68, 0.42));
+    border-color: rgba(124, 214, 174, 0.42);
+    color: #daf8ea;
+  }
+
+  .btn-tutorial-nav:hover:not(:disabled) {
+    background: linear-gradient(135deg, rgba(76, 150, 120, 0.48), rgba(46, 106, 84, 0.56));
+    border-color: var(--jade-bright);
+  }
+
+  .btn-sm {
+    padding: 5px 9px;
+    font-size: 12px;
+  }
+
+  .btn-lg {
+    padding: 10px 28px;
+    font-size: 14.5px;
+  }
+
+  .btn-full-width {
+    width: 100%;
+  }
+
+  .divider-v {
+    width: 1px;
+    height: 20px;
+    background: var(--panel-border-subtle);
+    margin: 0 2px;
+    flex-shrink: 0;
+  }
+
+  /* Segmented controls */
+  .seg-group {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+    gap: 7px;
+  }
+
+  .seg-btn {
+    appearance: none;
+    border: 1px solid var(--panel-border-subtle);
+    background: rgba(255, 248, 235, 0.04);
+    color: var(--text-muted);
+    padding: 9px 10px;
+    border-radius: var(--radius-sm);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease;
+    text-align: center;
+  }
+
+  .seg-btn:hover:not(:disabled) {
+    border-color: rgba(220, 166, 88, 0.5);
+    color: var(--text-main);
+  }
+
+  .seg-btn.selected {
+    background: rgba(220, 166, 88, 0.22);
+    border-color: var(--gold);
+    color: var(--gold-bright);
+    box-shadow: inset 0 0 0 1px rgba(220, 166, 88, 0.25);
+  }
+
+  /* Form controls */
+  .form-section {
+    margin-bottom: var(--space-4);
+  }
+
+  .form-section.compact {
+    margin-bottom: 10px;
+  }
+
+  .form-label {
+    display: block;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text-muted);
+    margin-bottom: 7px;
+  }
+
+  .form-row-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--space-3);
+  }
+
+  .text-input,
+  .num-input,
+  .select-input {
+    width: 100%;
+    background: rgba(255, 248, 235, 0.06);
+    border: 1px solid var(--panel-border-subtle);
+    color: var(--text-main);
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    font-family: inherit;
+    font-size: 13.5px;
+    transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease;
+  }
+
+  .text-input:focus,
+  .num-input:focus,
+  .select-input:focus {
+    border-color: var(--gold);
+    background: rgba(255, 248, 235, 0.1);
+  }
+
+  .select-input option {
+    background: var(--bg-surface);
+    color: var(--text-main);
+  }
+
+  .volume-slider,
+  .opt-range-slider,
+  .review-slider {
+    accent-color: var(--gold);
+    cursor: pointer;
+  }
+
+  .volume-slider {
+    width: 68px;
+  }
+
+  .opt-range-slider {
+    width: 100%;
+  }
+
+  @keyframes pulseUrgent {
+    from { opacity: 1; }
+    to { opacity: 0.52; }
+  }
+}
